@@ -1,0 +1,15 @@
+# 复制为 application-local.yml 后使用。application-local.yml 不要提交。
+# 种子账号（admin、finance、director、manager、employee）的密码都是 Test123456。
+# 启动时增加参数：--spring.profiles.active=local
+spring:
+  datasource:
+    url: jdbc:mysql://localhost:3307/hebao?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC
+    password: hebao
+
+hebao:
+  jwt:
+    secret: hebao-dev-jwt-secret-change-me-32bytes
+  recognition:
+    api-key: YOUR_DEEPSEEK_API_KEY
+    base-url: https://api.deepseek.com/v1
+    model: deepseek-flash

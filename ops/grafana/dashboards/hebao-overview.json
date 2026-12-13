@@ -1,0 +1,129 @@
+{
+  "uid": "hebao-overview",
+  "title": "智核报销与风控平台 - 核心可观测大屏",
+  "tags": ["hebao", "spring-boot", "risk"],
+  "timezone": "Asia/Shanghai",
+  "schemaVersion": 39,
+  "version": 2,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "HTTP 实时 QPS (1m)",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "hebao-prometheus" },
+      "targets": [
+        { "expr": "sum(rate(http_server_requests_seconds_count{uri!~\"/actuator.*\"}[1m])) or vector(0)", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps", "decimals": 2 } }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Outbox 待投递积压数",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "hebao-prometheus" },
+      "targets": [
+        { "expr": "hebao_outbox_pending_count", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "累计报销单总单量",
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "hebao-prometheus" },
+      "targets": [
+        { "expr": "max(hebao_claims_persisted_total) or sum(hebao_claims_submitted_total)", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "累计风控规则命中数",
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "hebao-prometheus" },
+      "targets": [
+        { "expr": "max(hebao_risk_hits_persisted_total) or sum(hebao_risk_hits_total)", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "HTTP 接口响应分位延迟 (P50 / P95 / P99)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "hebao-prometheus" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(http_server_requests_seconds_bucket{uri!~\"/actuator.*\"}[1m])) by (le)) or vector(0)",
+          "legendFormat": "P50 中位延迟",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(http_server_requests_seconds_bucket{uri!~\"/actuator.*\"}[1m])) by (le)) or vector(0)",
+          "legendFormat": "P95 分位延迟",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(http_server_requests_seconds_bucket{uri!~\"/actuator.*\"}[1m])) by (le)) or vector(0)",
+          "legendFormat": "P99 尾延迟",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "混合识票引擎耗时与模式监控",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "hebao-prometheus" },
+      "targets": [
+        {
+          "expr": "(rate(hebao_recognition_duration_seconds_sum[5m]) / (rate(hebao_recognition_duration_seconds_count[5m]) > 0)) or (hebao_recognition_duration_seconds_max >= 0)",
+          "legendFormat": "{{mode}} 耗时",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 7,
+      "type": "bargauge",
+      "title": "各风控规则实时命中分布 (R001-R014)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "hebao-prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (ruleCode, level) (hebao_risk_hits_total)",
+          "legendFormat": "{{ruleCode}} ({{level}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "JVM 堆内存使用趋势",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "hebao-prometheus" },
+      "targets": [
+        {
+          "expr": "sum(jvm_memory_used_bytes{area=\"heap\"})",
+          "legendFormat": "Heap Used",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(jvm_memory_max_bytes{area=\"heap\"})",
+          "legendFormat": "Heap Max",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    }
+  ]
+}

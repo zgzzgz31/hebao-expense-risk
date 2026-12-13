@@ -1,0 +1,89 @@
+spring:
+  application:
+    name: hebao
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: jdbc:mysql://localhost:3307/hebao?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC
+    username: hebao
+    password: hebao
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        type:
+          preferred_boolean_jdbc_type: TINYINT
+        jdbc:
+          time_zone: UTC
+  flyway:
+    enabled: true
+  data:
+    redis:
+      host: localhost
+      port: 6379
+    mongodb:
+      uri: mongodb://localhost:27017/hebao
+      auto-index-creation: true
+  rabbitmq:
+    host: localhost
+    port: 5672
+    username: guest
+    password: guest
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
+    listener:
+      simple:
+        default-requeue-rejected: false
+  servlet:
+    multipart:
+      max-file-size: 10MB
+      max-request-size: 12MB
+
+server:
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: when_authorized
+      roles: ADMIN,ROLE_ADMIN
+  metrics:
+    distribution:
+      percentiles-histogram:
+        "[http.server.requests]": true
+        "[hebao.recognition.duration]": true
+      slo:
+        "[http.server.requests]": 5ms,10ms,25ms,50ms,100ms,250ms,500ms,1s,2500ms
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level [%X{traceId:-}] %logger{36} - %msg%n"
+
+hebao:
+  jwt:
+    secret: ${JWT_SECRET:hebao-dev-jwt-secret-change-me-32bytes}
+    expiration-minutes: 30
+    expiration-hours: 12
+  minio:
+    endpoint: ${HEBAO_MINIO_ENDPOINT:http://localhost:9000}
+    public-endpoint: ${HEBAO_MINIO_PUBLIC_ENDPOINT:http://localhost:9000}
+    access-key: ${HEBAO_MINIO_ACCESS_KEY:hebao}
+    secret-key: ${HEBAO_MINIO_SECRET_KEY:hebao-secret}
+    bucket: ${HEBAO_MINIO_BUCKET:hebao}
+  recognition:
+    api-key: ${RECOGNITION_API_KEY:}
+    base-url: ${RECOGNITION_BASE_URL:https://api.openai.com/v1}
+    model: ${RECOGNITION_MODEL:gpt-4o-mini}
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html

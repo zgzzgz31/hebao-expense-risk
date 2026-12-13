@@ -1,0 +1,145 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: hebao-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: hebao
+      MYSQL_USER: hebao
+      MYSQL_PASSWORD: hebao
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    ports:
+      - "3307:3306"
+    volumes:
+      - hebao-mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    container_name: hebao-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - hebao-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  mongo:
+    image: mongo:7
+    container_name: hebao-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - hebao-mongo:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: hebao-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  minio:
+    image: minio/minio:RELEASE.2024-12-18T13-15-44Z
+    container_name: hebao-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: hebao
+      MINIO_ROOT_PASSWORD: hebao-secret
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - hebao-minio:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: hebao-prometheus
+    profiles: ["observability"]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./ops/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: hebao-grafana
+    profiles: ["observability"]
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+
+  backend:
+    build: ./backend
+    container_name: hebao-backend
+    profiles: ["full"]
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/hebao?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_MONGODB_URI: mongodb://mongo:27017/hebao
+      SPRING_RABBITMQ_HOST: rabbitmq
+      HEBAO_MINIO_ENDPOINT: http://minio:9000
+      HEBAO_MINIO_PUBLIC_ENDPOINT: ${HEBAO_MINIO_PUBLIC_ENDPOINT:-http://localhost:9000}
+      JWT_SECRET: ${JWT_SECRET:-hebao-dev-jwt-secret-change-me-32bytes}
+      RECOGNITION_API_KEY: ${RECOGNITION_API_KEY:-}
+      RECOGNITION_BASE_URL: ${RECOGNITION_BASE_URL:-https://api.deepseek.com/v1}
+      RECOGNITION_MODEL: ${RECOGNITION_MODEL:-deepseek-flash}
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    container_name: hebao-frontend
+    profiles: ["full"]
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+
+volumes:
+  hebao-mysql:
+  hebao-redis:
+  hebao-mongo:
+  hebao-minio:
