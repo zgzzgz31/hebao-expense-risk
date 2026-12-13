@@ -21,6 +21,7 @@ public class JwtService {
 
     private static final String BLACKLIST_PREFIX = "auth:blacklist:";
     private static final String REFRESH_PREFIX = "auth:refresh:";
+    private static final String REFRESH_GRACE_PREFIX = "auth:refresh:grace:";
     private static final String USER_STATE_PREFIX = "auth:user_state:";
     private static final String SSE_TICKET_PREFIX = "sse:ticket:";
     private static final Duration REFRESH_TTL = Duration.ofDays(7);
@@ -158,14 +159,83 @@ public class JwtService {
         }
     }
 
+    public RotatedSession rotateRefreshToken(String refreshToken) {
+        if (refreshToken == null || refreshToken.isBlank()) {
+            return null;
+        }
+        String trimmed = refreshToken.trim();
+        long graceSeconds = properties.effectiveRefreshGraceSeconds();
+        if (graceSeconds > 0) {
+            String gracePayload = redis.opsForValue().get(REFRESH_GRACE_PREFIX + trimmed);
+            if (gracePayload != null && !gracePayload.isBlank()) {
+                RotatedSession cached = parseGracePayload(gracePayload);
+                if (cached != null) {
+                    return cached;
+                }
+            }
+        }
+
+        Long userId = consumeRefreshToken(trimmed);
+        if (userId == null) {
+            return null;
+        }
+        AppUser user = appUserRepository.findById(userId)
+                .filter(AppUser::isEnabled)
+                .orElse(null);
+        if (user == null) {
+            return null;
+        }
+        String newAccessToken = issue(user);
+        String newRefreshToken = issueRefreshToken(user);
+        if (graceSeconds > 0) {
+            String graceValue = user.getId() + "|" + user.getTokenVersion() + "|" + newRefreshToken + "|" + newAccessToken;
+            try {
+                redis.opsForValue().set(REFRESH_GRACE_PREFIX + trimmed, graceValue, Duration.ofSeconds(graceSeconds));
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return new RotatedSession(user, newAccessToken, newRefreshToken);
+    }
+
+    private RotatedSession parseGracePayload(String payload) {
+        String[] parts = payload.split("\\|", 4);
+        if (parts.length != 4) {
+            return null;
+        }
+        try {
+            Long uid = Long.parseLong(parts[0]);
+            int tokenVer = Integer.parseInt(parts[1]);
+            String newRefreshToken = parts[2];
+            String newAccessToken = parts[3];
+            // 仅当新刷新令牌仍存活且账号未停用/未递增 tokenVersion 时允许宽限窗口幂等返回
+            if (!Boolean.TRUE.equals(redis.hasKey(REFRESH_PREFIX + newRefreshToken))) {
+                return null;
+            }
+            AppUser user = appUserRepository.findById(uid)
+                    .filter(u -> u.isEnabled() && u.getTokenVersion() == tokenVer)
+                    .orElse(null);
+            if (user == null) {
+                return null;
+            }
+            return new RotatedSession(user, newAccessToken, newRefreshToken);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
     public void revokeRefreshToken(String refreshToken) {
         if (refreshToken == null || refreshToken.isBlank()) {
             return;
         }
+        String trimmed = refreshToken.trim();
         try {
-            redis.delete(REFRESH_PREFIX + refreshToken.trim());
+            redis.delete(REFRESH_PREFIX + trimmed);
+            redis.delete(REFRESH_GRACE_PREFIX + trimmed);
         } catch (RuntimeException ignored) {
         }
+    }
+
+    public record RotatedSession(AppUser user, String accessToken, String refreshToken) {
     }
 
     public String issueSseTicket(AppUser user) {

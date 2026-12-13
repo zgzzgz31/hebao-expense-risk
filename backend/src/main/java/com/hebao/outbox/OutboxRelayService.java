@@ -5,6 +5,7 @@ import com.hebao.claim.ClaimMessage;
 import com.hebao.common.BusinessException;
 import com.hebao.common.RedisLockService;
 import com.hebao.common.TraceIdFilter;
+import com.hebao.config.PostCommitExecutor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -40,6 +41,7 @@ public class OutboxRelayService {
     private final RabbitTemplate rabbitTemplate;
     private final ObjectMapper objectMapper;
     private final RedisLockService redisLockService;
+    private final PostCommitExecutor postCommitExecutor;
     private final TransactionTemplate newTxTemplate;
 
     public OutboxRelayService(
@@ -47,12 +49,14 @@ public class OutboxRelayService {
             RabbitTemplate rabbitTemplate,
             ObjectMapper objectMapper,
             RedisLockService redisLockService,
+            PostCommitExecutor postCommitExecutor,
             PlatformTransactionManager transactionManager
     ) {
         this.outboxEventRepository = outboxEventRepository;
         this.rabbitTemplate = rabbitTemplate;
         this.objectMapper = objectMapper;
         this.redisLockService = redisLockService;
+        this.postCommitExecutor = postCommitExecutor;
         this.newTxTemplate = new TransactionTemplate(transactionManager);
         this.newTxTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
@@ -80,11 +84,11 @@ public class OutboxRelayService {
                 TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                     @Override
                     public void afterCommit() {
-                        dispatchSingle(eventId);
+                        postCommitExecutor.submit("outbox-dispatch-" + eventId, () -> dispatchSingle(eventId));
                     }
                 });
             } else {
-                dispatchSingle(eventId);
+                postCommitExecutor.submit("outbox-dispatch-" + eventId, () -> dispatchSingle(eventId));
             }
         } catch (Exception exception) {
             throw new IllegalStateException("写入本地消息表失败", exception);
@@ -102,6 +106,29 @@ public class OutboxRelayService {
                 dispatchSingle(event.getId());
             }
         });
+    }
+
+    @Scheduled(cron = "0 30 3 * * *")
+    public void cleanupSentEvents() {
+        redisLockService.executeWithLock("lock:job:outbox-cleanup", Duration.ofMinutes(5), () -> {
+            int deleted = cleanupSentEventsOlderThan(Duration.ofDays(14));
+            if (deleted > 0) {
+                log.info("已归档清理 {} 条历史已投递 Outbox 事件", deleted);
+            }
+        });
+    }
+
+    public int cleanupSentEventsOlderThan(Duration retention) {
+        Instant cutoff = Instant.now().minus(retention);
+        int totalDeleted = 0;
+        for (int round = 0; round < 20; round++) {
+            int batch = outboxEventRepository.deleteSentBefore(cutoff, 500);
+            totalDeleted += batch;
+            if (batch < 500) {
+                break;
+            }
+        }
+        return totalDeleted;
     }
 
     public void dispatchSingle(Long outboxId) {

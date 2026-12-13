@@ -5,6 +5,7 @@ import com.hebao.admin.DepartmentRepository;
 import com.hebao.common.BusinessException;
 import com.hebao.common.DataMaskingUtil;
 import com.hebao.common.HebaoMetrics;
+import com.hebao.config.PostCommitExecutor;
 import com.hebao.file.ArchiveVoucherService;
 import com.hebao.notify.NotificationService;
 import com.hebao.user.AppUser;
@@ -12,6 +13,8 @@ import com.hebao.user.AppUserRepository;
 import com.hebao.user.CurrentUser;
 import com.hebao.user.Role;
 import jakarta.validation.constraints.NotEmpty;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -51,6 +54,7 @@ public class PaymentBatchService {
     private final NotificationService notificationService;
     private final HebaoMetrics hebaoMetrics;
     private final CurrentUser currentUser;
+    private final PostCommitExecutor postCommitExecutor;
 
     public PaymentBatchService(
             PaymentBatchRepository batchRepository,
@@ -62,7 +66,8 @@ public class PaymentBatchService {
             ArchiveVoucherService archiveVoucherService,
             NotificationService notificationService,
             HebaoMetrics hebaoMetrics,
-            CurrentUser currentUser
+            CurrentUser currentUser,
+            PostCommitExecutor postCommitExecutor
     ) {
         this.batchRepository = batchRepository;
         this.claimRepository = claimRepository;
@@ -74,36 +79,72 @@ public class PaymentBatchService {
         this.notificationService = notificationService;
         this.hebaoMetrics = hebaoMetrics;
         this.currentUser = currentUser;
+        this.postCommitExecutor = postCommitExecutor;
     }
 
     public List<PaymentBatchView> listBatches() {
+        requireFinanceOrAdmin();
+        return toBatchViews(batchRepository.findAllByOrderByCreatedAtDesc());
+    }
+
+    public ClaimService.PageResult<PaymentBatchView> pageBatches(int page, int size) {
+        requireFinanceOrAdmin();
+        int safePage = Math.max(0, page);
+        int safeSize = Math.min(100, Math.max(1, size));
+        Page<PaymentBatch> result = batchRepository.findAllByOrderByCreatedAtDesc(PageRequest.of(safePage, safeSize));
+        return new ClaimService.PageResult<>(
+                toBatchViews(result.getContent()),
+                result.getTotalElements(),
+                result.getTotalPages(),
+                result.getNumber(),
+                result.getSize()
+        );
+    }
+
+    private List<PaymentBatchView> toBatchViews(List<PaymentBatch> batches) {
+        if (batches == null || batches.isEmpty()) {
+            return List.of();
+        }
+        LinkedHashSet<Long> operatorIds = new LinkedHashSet<>();
+        List<Long> batchIds = new ArrayList<>(batches.size());
+        for (PaymentBatch b : batches) {
+            batchIds.add(b.getId());
+            if (b.getOperatorId() != null) {
+                operatorIds.add(b.getOperatorId());
+            }
+        }
+        Map<Long, String> userNames = new HashMap<>();
+        if (!operatorIds.isEmpty()) {
+            userRepository.findAllById(operatorIds).forEach(u -> userNames.put(u.getId(), u.getDisplayName()));
+        }
+        // 单次批量查询归属报销单号，彻底消除 1+N 查询
+        Map<Long, List<String>> claimNosByBatch = new HashMap<>();
+        for (ExpenseClaim c : claimRepository.findByPaymentBatchIdInOrderByIdAsc(batchIds)) {
+            if (c.getPaymentBatchId() != null) {
+                claimNosByBatch.computeIfAbsent(c.getPaymentBatchId(), ignored -> new ArrayList<>()).add(c.getClaimNo());
+            }
+        }
+        return batches.stream().map(b -> new PaymentBatchView(
+                b.getId(),
+                b.getBatchNo(),
+                b.getChannel(),
+                b.getClaimCount(),
+                b.getTotalAmount(),
+                b.getStatus(),
+                b.getBankRef(),
+                b.getRemark(),
+                userNames.getOrDefault(b.getOperatorId(), "财务"),
+                claimNosByBatch.getOrDefault(b.getId(), List.of()),
+                b.getCreatedAt(),
+                b.getCompletedAt()
+        )).toList();
+    }
+
+    private void requireFinanceOrAdmin() {
         AppUser user = currentUser.require();
         if (user.getRole() != Role.FINANCE && user.getRole() != Role.ADMIN) {
             throw new BusinessException(403, "仅财务或管理员可查看付款批次");
         }
-        List<PaymentBatch> batches = batchRepository.findAllByOrderByCreatedAtDesc();
-        Map<Long, String> userNames = new HashMap<>();
-        userRepository.findAll().forEach(u -> userNames.put(u.getId(), u.getDisplayName()));
-
-        return batches.stream().map(b -> {
-            List<String> claimNos = claimRepository.findByPaymentBatchIdOrderByIdAsc(b.getId()).stream()
-                    .map(ExpenseClaim::getClaimNo)
-                    .toList();
-            return new PaymentBatchView(
-                    b.getId(),
-                    b.getBatchNo(),
-                    b.getChannel(),
-                    b.getClaimCount(),
-                    b.getTotalAmount(),
-                    b.getStatus(),
-                    b.getBankRef(),
-                    b.getRemark(),
-                    userNames.getOrDefault(b.getOperatorId(), "财务"),
-                    claimNos,
-                    b.getCreatedAt(),
-                    b.getCompletedAt()
-            );
-        }).toList();
     }
 
     @Transactional
@@ -269,19 +310,25 @@ public class PaymentBatchService {
         }
         batch.markCompleted(bankRef, "已完成 " + claims.size() + " 笔批量打款并生成电子归档凭证");
         batchRepository.save(batch);
+        if (!claims.isEmpty()) {
+            ExpenseClaim first = claims.get(0);
+            notificationService.pushClaimUpdatedToFinance(first.getId(), batch.getBatchNo(), ExpenseClaim.PAID, "批量付款批次已完成");
+        }
 
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
                     for (Long claimId : paidIds) {
-                        archiveVoucherService.archiveAfterCommitQuietly(claimId);
+                        postCommitExecutor.submit("voucher-archive-" + claimId,
+                                () -> archiveVoucherService.archiveAfterCommitQuietly(claimId));
                     }
                 }
             });
         } else {
             for (Long claimId : paidIds) {
-                archiveVoucherService.archiveAfterCommitQuietly(claimId);
+                postCommitExecutor.submit("voucher-archive-" + claimId,
+                        () -> archiveVoucherService.archiveAfterCommitQuietly(claimId));
             }
         }
     }

@@ -7,7 +7,7 @@ import java.math.BigDecimal;
 import java.util.List;
 
 /**
- * 动态审批流模板匹配服务，支持单笔及多明细差旅单全类目最高管控策略匹配。
+ * 动态审批流模板匹配服务：单笔按优先级短路匹配；多明细差旅单先按单明细优先级短路命中，再跨明细聚合最高管控策略。
  */
 @Service
 public class ApprovalFlowService {
@@ -20,10 +20,9 @@ public class ApprovalFlowService {
 
     public MatchedFlow match(Long departmentId, Long expenseTypeId, BigDecimal claimAmount) {
         List<ApprovalFlowRule> rules = repository.findByEnabledTrueOrderByPriorityAscIdAsc();
-        for (ApprovalFlowRule rule : rules) {
-            if (rule.matches(departmentId, expenseTypeId, claimAmount)) {
-                return new MatchedFlow(rule.getName(), rule.isRequireDirector(), rule.isRequireFinanceReview());
-            }
+        ApprovalFlowRule matched = matchFirst(rules, departmentId, expenseTypeId, claimAmount, claimAmount);
+        if (matched != null) {
+            return new MatchedFlow(matched.getName(), matched.isRequireDirector(), matched.isRequireFinanceReview());
         }
         return new MatchedFlow("默认直属审批", false, false);
     }
@@ -38,39 +37,55 @@ public class ApprovalFlowService {
             return match(departmentId, primaryExpenseTypeId, claimAmount);
         }
         List<ApprovalFlowRule> rules = repository.findByEnabledTrueOrderByPriorityAscIdAsc();
-        String primaryMatchedName = null;
+        ApprovalFlowRule winningRule = null;
         boolean requireDirector = false;
         boolean requireFinance = false;
 
-        for (ApprovalFlowRule rule : rules) {
-            boolean matched = rule.matches(departmentId, primaryExpenseTypeId, claimAmount);
-            if (!matched) {
-                for (ClaimItem item : items) {
-                    BigDecimal amountToCheck = rule.getExpenseTypeId() == null ? claimAmount : item.getAmount();
-                    if (rule.matches(departmentId, item.getExpenseTypeId(), amountToCheck)) {
-                        matched = true;
-                        break;
-                    }
-                }
+        for (ClaimItem item : items) {
+            ApprovalFlowRule itemRule = matchFirst(
+                    rules,
+                    departmentId,
+                    item.getExpenseTypeId(),
+                    item.getAmount(),
+                    claimAmount
+            );
+            if (itemRule == null) {
+                continue;
             }
-            if (matched) {
-                if (primaryMatchedName == null || (rule.isRequireFinanceReview() && !requireFinance)
-                        || (rule.isRequireDirector() && !requireDirector)) {
-                    if (primaryMatchedName == null) {
-                        primaryMatchedName = rule.getName();
-                    } else if ((rule.isRequireFinanceReview() || rule.isRequireDirector())
-                            && !(requireFinance && requireDirector)) {
-                        primaryMatchedName = rule.getName();
-                    }
-                }
-                requireDirector |= rule.isRequireDirector();
-                requireFinance |= rule.isRequireFinanceReview();
+            boolean raisesControl = (itemRule.isRequireFinanceReview() && !requireFinance)
+                    || (itemRule.isRequireDirector() && !requireDirector);
+            if (winningRule == null
+                    || raisesControl
+                    || (controlRank(itemRule) == controlRank(winningRule) && itemRule.getPriority() < winningRule.getPriority())) {
+                winningRule = itemRule;
             }
+            requireDirector |= itemRule.isRequireDirector();
+            requireFinance |= itemRule.isRequireFinanceReview();
         }
-        if (primaryMatchedName == null) {
+        if (winningRule == null) {
             return new MatchedFlow("默认直属审批", false, false);
         }
-        return new MatchedFlow(primaryMatchedName, requireDirector, requireFinance);
+        return new MatchedFlow(winningRule.getName(), requireDirector, requireFinance);
+    }
+
+    private static ApprovalFlowRule matchFirst(
+            List<ApprovalFlowRule> orderedRules,
+            Long departmentId,
+            Long expenseTypeId,
+            BigDecimal itemAmount,
+            BigDecimal claimAmount
+    ) {
+        for (ApprovalFlowRule rule : orderedRules) {
+            BigDecimal amountToCheck = rule.getExpenseTypeId() == null ? claimAmount : itemAmount;
+            if (rule.matches(departmentId, expenseTypeId, amountToCheck)) {
+                return rule;
+            }
+        }
+        return null;
+    }
+
+    private static int controlRank(ApprovalFlowRule rule) {
+        return (rule.isRequireFinanceReview() ? 2 : 0) + (rule.isRequireDirector() ? 1 : 0);
     }
 
     public record MatchedFlow(String flowName, boolean requireDirector, boolean requireFinanceReview) {

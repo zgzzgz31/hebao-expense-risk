@@ -149,18 +149,56 @@ public class RiskContextService {
 
         long splitCount = 0L;
         BigDecimal splitSum = BigDecimal.ZERO;
-        if (enabled(rules.get("R013")) && expenseType.getLimitAmount() != null) {
-            List<Object[]> splitRows = expenseClaimRepository.countAndSumRecentBelowLimit(
-                    claim.getUserId(),
-                    claim.getExpenseTypeId(),
-                    claim.getId(),
-                    Instant.now().minus(7, ChronoUnit.DAYS),
-                    expenseType.getLimitAmount()
-            );
-            if (!splitRows.isEmpty() && splitRows.get(0) != null) {
-                Object[] row = splitRows.get(0);
-                splitCount = row[0] instanceof Number n ? n.longValue() : 0L;
-                splitSum = row[1] instanceof BigDecimal bd ? bd : new BigDecimal(String.valueOf(row[1]));
+        List<RiskEngine.CategorySplitFact> categorySplitFacts = new ArrayList<>();
+        if (enabled(rules.get("R013"))) {
+            Instant sevenDaysAgo = Instant.now().minus(7, ChronoUnit.DAYS);
+            long excludeId = claim.getId() == null ? -1L : claim.getId();
+            Map<Long, BigDecimal> currentAmountsByType = new LinkedHashMap<>();
+            if (!claimItems.isEmpty()) {
+                for (ClaimItem ci : claimItems) {
+                    if (ci.getExpenseTypeId() != null && ci.getAmount() != null) {
+                        currentAmountsByType.merge(ci.getExpenseTypeId(), ci.getAmount(), BigDecimal::add);
+                    }
+                }
+            } else if (claim.getExpenseTypeId() != null && claim.getClaimAmount() != null) {
+                currentAmountsByType.put(claim.getExpenseTypeId(), claim.getClaimAmount());
+            }
+
+            for (Map.Entry<Long, BigDecimal> entry : currentAmountsByType.entrySet()) {
+                Long catTypeId = entry.getKey();
+                BigDecimal currentCatAmt = entry.getValue();
+                ExpenseType catType = typesById.get(catTypeId);
+                if (catType == null || catType.getLimitAmount() == null) {
+                    continue;
+                }
+                long catPriorCount = 0L;
+                BigDecimal catPriorSum = BigDecimal.ZERO;
+                if (currentCatAmt.compareTo(catType.getLimitAmount()) <= 0) {
+                    List<Object[]> rows = claimItemRepository.countAndSumRecentCategoryBelowLimit(
+                            claim.getUserId(),
+                            catTypeId,
+                            excludeId,
+                            sevenDaysAgo,
+                            catType.getLimitAmount()
+                    );
+                    if (!rows.isEmpty() && rows.get(0) != null) {
+                        Object[] row = rows.get(0);
+                        catPriorCount = row[0] instanceof Number n ? n.longValue() : 0L;
+                        catPriorSum = row[1] instanceof BigDecimal bd ? bd : new BigDecimal(String.valueOf(row[1]));
+                    }
+                }
+                categorySplitFacts.add(new RiskEngine.CategorySplitFact(
+                        catTypeId,
+                        catType.getName(),
+                        currentCatAmt,
+                        catType.getLimitAmount(),
+                        catPriorCount,
+                        catPriorSum
+                ));
+                if (catTypeId.equals(claim.getExpenseTypeId())) {
+                    splitCount = catPriorCount;
+                    splitSum = catPriorSum;
+                }
             }
         }
 
@@ -189,7 +227,8 @@ public class RiskContextService {
                 splitSum,
                 enabled(rules.get("R014")),
                 effectiveTypeName,
-                itemLimits
+                itemLimits,
+                categorySplitFacts
         );
 
         RiskEngine.Outcome baseOutcome = riskEngine.evaluate(context);

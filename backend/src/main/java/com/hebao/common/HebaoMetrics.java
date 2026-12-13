@@ -9,17 +9,32 @@ import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import jakarta.annotation.PostConstruct;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 @Component
 public class HebaoMetrics {
 
+    private static final Logger log = LoggerFactory.getLogger(HebaoMetrics.class);
     private static final List<String> DEFAULT_EXPENSE_TYPES = List.of("交通", "餐饮", "住宿", "办公");
-    private static final List<String> DEFAULT_MODES = List.of("pdf-text", "live-vlm", "mock", "cache:pdf-text", "cache:live-vlm");
+    private static final List<String> DEFAULT_MODES = List.of(
+            "pdf-text",
+            "pdf+vlm-verify",
+            "live-vlm",
+            "mock",
+            "cache:pdf-text",
+            "cache:pdf+vlm-verify",
+            "cache:live-vlm"
+    );
     private static final Map<String, String> DEFAULT_RULE_LEVELS = Map.ofEntries(
             Map.entry("R001", "REJECT"),
             Map.entry("R002", "REJECT"),
@@ -38,8 +53,14 @@ public class HebaoMetrics {
     );
 
     private final MeterRegistry registry;
+    private final OutboxEventRepository outboxEventRepository;
     private final ExpenseClaimRepository expenseClaimRepository;
     private final RiskHitRepository riskHitRepository;
+
+    private final AtomicLong outboxPendingCount = new AtomicLong(0L);
+    private final AtomicLong claimsPersistedCount = new AtomicLong(0L);
+    private final AtomicLong riskHitsPersistedCount = new AtomicLong(0L);
+    private final Map<String, AtomicLong> persistedRuleHitCounts = new ConcurrentHashMap<>();
 
     public HebaoMetrics(
             MeterRegistry registry,
@@ -48,17 +69,18 @@ public class HebaoMetrics {
             RiskHitRepository riskHitRepository
     ) {
         this.registry = registry;
+        this.outboxEventRepository = outboxEventRepository;
         this.expenseClaimRepository = expenseClaimRepository;
         this.riskHitRepository = riskHitRepository;
-        Gauge.builder("hebao_outbox_pending_count", outboxEventRepository,
-                        repo -> repo.countByStatusIn(List.of(OutboxEvent.PENDING, OutboxEvent.SENDING)))
+
+        Gauge.builder("hebao_outbox_pending_count", outboxPendingCount, AtomicLong::get)
                 .description("Pending or sending outbox events awaiting RabbitMQ relay")
                 .register(registry);
-        Gauge.builder("hebao_claims_persisted_total", expenseClaimRepository, ExpenseClaimRepository::count)
-                .description("Total persisted expense claims in MySQL")
+        Gauge.builder("hebao_claims_persisted", claimsPersistedCount, AtomicLong::get)
+                .description("Persisted expense claims count in MySQL")
                 .register(registry);
-        Gauge.builder("hebao_risk_hits_persisted_total", riskHitRepository, RiskHitRepository::count)
-                .description("Total persisted risk hits in MySQL")
+        Gauge.builder("hebao_risk_hits_persisted", riskHitsPersistedCount, AtomicLong::get)
+                .description("Persisted risk hits count in MySQL")
                 .register(registry);
     }
 
@@ -69,15 +91,58 @@ public class HebaoMetrics {
                     .tag("expenseType", type)
                     .register(registry);
         }
-        DEFAULT_RULE_LEVELS.forEach((code, level) -> Counter.builder("hebao_risk_hits_total")
-                .tag("ruleCode", code)
-                .tag("level", level)
-                .register(registry));
+        DEFAULT_RULE_LEVELS.forEach((code, level) -> {
+            Counter.builder("hebao_risk_hits_total")
+                    .tag("ruleCode", code)
+                    .tag("level", level)
+                    .register(registry);
+            ensurePersistedRuleGauge(code, level);
+        });
         for (String mode : DEFAULT_MODES) {
-            Timer.builder("hebao_recognition_duration_seconds")
+            Timer.builder("hebao.recognition.duration")
                     .tag("mode", mode)
                     .register(registry);
         }
+        refreshPersistedGauges();
+    }
+
+    @Scheduled(fixedDelay = 15000)
+    public void refreshPersistedGauges() {
+        try {
+            outboxPendingCount.set(outboxEventRepository.countByStatusIn(List.of(OutboxEvent.PENDING, OutboxEvent.SENDING)));
+            claimsPersistedCount.set(expenseClaimRepository.count());
+            riskHitsPersistedCount.set(riskHitRepository.count());
+
+            Map<String, Long> latestByRule = new HashMap<>();
+            for (Object[] row : riskHitRepository.countByRuleCodeAndLevel()) {
+                String code = String.valueOf(row[0]);
+                String level = String.valueOf(row[1]);
+                long cnt = ((Number) row[2]).longValue();
+                String key = code + "|" + level;
+                latestByRule.put(key, cnt);
+                ensurePersistedRuleGauge(code, level).set(cnt);
+            }
+            persistedRuleHitCounts.forEach((key, holder) -> {
+                if (!latestByRule.containsKey(key)) {
+                    holder.set(0L);
+                }
+            });
+        } catch (Exception exception) {
+            log.debug("定时刷新持久化 Prometheus 指标缓存失败: {}", exception.getMessage());
+        }
+    }
+
+    private AtomicLong ensurePersistedRuleGauge(String ruleCode, String level) {
+        String key = ruleCode + "|" + level;
+        return persistedRuleHitCounts.computeIfAbsent(key, ignored -> {
+            AtomicLong holder = new AtomicLong(0L);
+            Gauge.builder("hebao_risk_hits_persisted_by_rule", holder, AtomicLong::get)
+                    .tag("ruleCode", ruleCode)
+                    .tag("level", level)
+                    .description("Persisted risk hits grouped by ruleCode and level")
+                    .register(registry);
+            return holder;
+        });
     }
 
     public void recordSubmitted(String expenseType) {
@@ -103,7 +168,7 @@ public class HebaoMetrics {
     }
 
     public void recordRecognitionDuration(String mode, long durationMs) {
-        Timer.builder("hebao_recognition_duration_seconds")
+        Timer.builder("hebao.recognition.duration")
                 .tag("mode", mode == null ? "unknown" : mode)
                 .register(registry)
                 .record(Math.max(0L, durationMs), TimeUnit.MILLISECONDS);

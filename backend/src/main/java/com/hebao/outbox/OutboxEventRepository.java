@@ -4,6 +4,7 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.util.Collection;
@@ -33,4 +34,9 @@ public interface OutboxEventRepository extends JpaRepository<OutboxEvent, Long> 
     long countByStatus(String status);
 
     long countByStatusIn(Collection<String> statuses);
+
+    @Modifying
+    @Transactional
+    @Query(value = "DELETE FROM outbox_event WHERE status = 'SENT' AND sent_at IS NOT NULL AND sent_at < :cutoff LIMIT :limit", nativeQuery = true)
+    int deleteSentBefore(Instant cutoff, int limit);
 }

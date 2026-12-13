@@ -299,10 +299,18 @@ public class RiskEngine {
 
         @Override
         public List<Hit> evaluate(Context context) {
+            boolean requireBuyerTaxNo = !blank(context.buyerTaxNo());
             List<Hit> hits = new ArrayList<>();
             for (InvoiceFact invoice : context.invoices()) {
-                if (invoice.total() == null || blank(invoice.invoiceNumber()) || invoice.invoiceDate() == null || blank(invoice.buyerName())) {
-                    hits.add(new Hit("R006", RiskLevel.MANUAL, "字段不完整：购方抬头、价税合计、发票号码或开票日期缺失", invoice.id()));
+                boolean missingCore = invoice.total() == null
+                        || blank(invoice.invoiceNumber())
+                        || invoice.invoiceDate() == null
+                        || blank(invoice.buyerName());
+                boolean missingBuyerTaxNo = requireBuyerTaxNo && blank(invoice.buyerTaxNo());
+                if (missingCore) {
+                    hits.add(new Hit("R006", RiskLevel.MANUAL, "字段不完整：购方抬头、购方税号、价税合计、发票号码或开票日期缺失", invoice.id()));
+                } else if (missingBuyerTaxNo) {
+                    hits.add(new Hit("R006", RiskLevel.MANUAL, "字段不完整：企业报销购方纳税人识别号缺失，请财务人工核验", invoice.id()));
                 }
             }
             return hits;
@@ -477,7 +485,37 @@ public class RiskEngine {
 
         @Override
         public List<Hit> evaluate(Context context) {
-            if (!context.splitRuleEnabled() || context.limitAmount() == null || context.claimAmount() == null) {
+            if (!context.splitRuleEnabled()) {
+                return List.of();
+            }
+            List<CategorySplitFact> categoryFacts = context.categorySplitFacts();
+            if (categoryFacts != null && !categoryFacts.isEmpty()) {
+                List<Hit> hits = new ArrayList<>();
+                for (CategorySplitFact cat : categoryFacts) {
+                    if (cat.limitAmount() == null || cat.currentAmount() == null) {
+                        continue;
+                    }
+                    if (cat.currentAmount().compareTo(cat.limitAmount()) > 0 || cat.priorCount() < 1) {
+                        continue;
+                    }
+                    BigDecimal priorSum = cat.priorSum() == null ? BigDecimal.ZERO : cat.priorSum();
+                    BigDecimal combined = priorSum.add(cat.currentAmount());
+                    BigDecimal threshold = cat.limitAmount().multiply(new BigDecimal("1.20")).setScale(2, RoundingMode.HALF_UP);
+                    if (combined.compareTo(threshold) > 0) {
+                        long totalCount = cat.priorCount() + 1;
+                        String catLabel = blank(cat.expenseTypeName()) ? "同类目" : "「" + cat.expenseTypeName() + "」类目";
+                        hits.add(new Hit(
+                                "R013",
+                                RiskLevel.MANUAL,
+                                "疑似拆单避限：近 7 天" + catLabel + "累计申报 " + totalCount + " 笔均未超限额，合计 ¥"
+                                        + combined.setScale(2, RoundingMode.HALF_UP) + " 已超过标准限额 120%",
+                                null
+                        ));
+                    }
+                }
+                return hits;
+            }
+            if (context.limitAmount() == null || context.claimAmount() == null) {
                 return List.of();
             }
             if (context.claimAmount().compareTo(context.limitAmount()) > 0 || context.recentSameTypeBelowLimitCount() < 1) {
@@ -640,6 +678,16 @@ public class RiskEngine {
     ) {
     }
 
+    public record CategorySplitFact(
+            Long expenseTypeId,
+            String expenseTypeName,
+            BigDecimal currentAmount,
+            BigDecimal limitAmount,
+            long priorCount,
+            BigDecimal priorSum
+    ) {
+    }
+
     public record Context(
             BigDecimal claimAmount,
             BigDecimal limitAmount,
@@ -665,8 +713,45 @@ public class RiskEngine {
             BigDecimal recentSameTypeBelowLimitSum,
             boolean weekendRuleEnabled,
             String expenseTypeName,
-            List<ItemLimitFact> itemLimits
+            List<ItemLimitFact> itemLimits,
+            List<CategorySplitFact> categorySplitFacts
     ) {
+        public Context(
+                BigDecimal claimAmount,
+                BigDecimal limitAmount,
+                String buyerName,
+                BigDecimal manualRatio,
+                Integer serialDays,
+                Integer frequentCount,
+                BigDecimal largeAmount,
+                boolean limitRuleEnabled,
+                boolean serialRuleEnabled,
+                boolean frequentRuleEnabled,
+                boolean largeRuleEnabled,
+                long recentClaimCount,
+                List<InvoiceFact> invoices,
+                List<OccupiedInvoice> occupied,
+                String buyerTaxNo,
+                Integer maxInvoiceAgeDays,
+                boolean invoiceDateRuleEnabled,
+                boolean taxMathRuleEnabled,
+                boolean tamperRuleEnabled,
+                boolean splitRuleEnabled,
+                long recentSameTypeBelowLimitCount,
+                BigDecimal recentSameTypeBelowLimitSum,
+                boolean weekendRuleEnabled,
+                String expenseTypeName,
+                List<ItemLimitFact> itemLimits
+        ) {
+            this(
+                    claimAmount, limitAmount, buyerName, manualRatio, serialDays, frequentCount, largeAmount,
+                    limitRuleEnabled, serialRuleEnabled, frequentRuleEnabled, largeRuleEnabled,
+                    recentClaimCount, invoices, occupied, buyerTaxNo, maxInvoiceAgeDays,
+                    invoiceDateRuleEnabled, taxMathRuleEnabled,
+                    tamperRuleEnabled, splitRuleEnabled, recentSameTypeBelowLimitCount, recentSameTypeBelowLimitSum,
+                    weekendRuleEnabled, expenseTypeName, itemLimits, List.of()
+            );
+        }
         public Context(
                 BigDecimal claimAmount,
                 BigDecimal limitAmount,

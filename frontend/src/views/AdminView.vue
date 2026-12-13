@@ -98,7 +98,7 @@
           type="info"
           :closable="false"
           style="margin-bottom: 14px"
-          title="R001–R003 核心底线规则不可关闭；R011–R014 覆盖 AI 语义合规、视觉防伪、拆单避限与周末消费监控；下方支持 SpEL 沙箱动态扩展规则。"
+          title="R001–R003 与 R006 核心底线规则不可关闭；R011–R014 覆盖 AI 语义合规、视觉防伪、拆单避限与周末消费监控；下方支持 SpEL 沙箱动态扩展规则。"
         />
         <el-table :data="rules" stripe style="margin-bottom: 24px">
           <el-table-column prop="ruleCode" label="编码" width="85" />
@@ -137,7 +137,7 @@
           </el-table-column>
           <el-table-column label="启用" width="90">
             <template #default="{ row }">
-              <el-switch v-model="row.enabled" :disabled="['R001', 'R002', 'R003'].includes(row.ruleCode)" />
+              <el-switch v-model="row.enabled" :disabled="['R001', 'R002', 'R003', 'R006'].includes(row.ruleCode)" />
             </template>
           </el-table-column>
           <el-table-column label="操作" width="100">

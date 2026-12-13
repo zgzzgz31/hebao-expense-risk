@@ -2,11 +2,15 @@ package com.hebao.admin;
 
 import com.hebao.claim.ExpenseClaim;
 import com.hebao.user.AppUserRepository;
-import org.springframework.dao.DataIntegrityViolationException;
+import jakarta.annotation.PostConstruct;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
@@ -15,20 +19,25 @@ import java.time.ZoneId;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 部门月度预算行级悲观锁（FOR UPDATE）冻结、核销与释放服务，支持跨月自动继承额度初始化。
+ * 部门月度预算行级悲观锁（FOR UPDATE）冻结、核销与释放服务：
+ * - 启动与每小时自动预热当月与次月预算行；
+ * - 标量 exists + 单锁序列化初始化，杜绝 Hibernate 一级缓存旧 @Version 并发 409、InnoDB S->X 锁升级死锁及 REQUIRES_NEW 连接池自死锁。
  */
 @Service
 public class DepartmentBudgetService {
 
+    private static final Logger log = LoggerFactory.getLogger(DepartmentBudgetService.class);
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     private static final BigDecimal DEFAULT_MONTHLY_LIMIT = new BigDecimal("50000.00");
 
     private final DepartmentBudgetRepository budgetRepository;
     private final DepartmentRepository departmentRepository;
     private final AppUserRepository appUserRepository;
-    private final TransactionTemplate newTxTemplate;
+    private final TransactionTemplate requiredTxTemplate;
+    private final ConcurrentHashMap<String, Object> monthInitLocks = new ConcurrentHashMap<>();
 
     public DepartmentBudgetService(
             DepartmentBudgetRepository budgetRepository,
@@ -39,28 +48,42 @@ public class DepartmentBudgetService {
         this.budgetRepository = budgetRepository;
         this.departmentRepository = departmentRepository;
         this.appUserRepository = appUserRepository;
-        this.newTxTemplate = new TransactionTemplate(transactionManager);
-        this.newTxTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.requiredTxTemplate = new TransactionTemplate(transactionManager);
+        this.requiredTxTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRED);
     }
 
-    @Transactional
+    @PostConstruct
+    @Scheduled(cron = "0 5 * * * *")
+    public void prewarmCurrentAndNextMonthBudgets() {
+        try {
+            YearMonth current = YearMonth.now(SHANGHAI);
+            ensureAllDepartmentsInitialized(current.toString());
+            ensureAllDepartmentsInitialized(current.plusMonths(1).toString());
+        } catch (Exception exception) {
+            log.debug("预热当月及次月部门预算跳过: {}", exception.getMessage());
+        }
+    }
+
     public boolean freezeForClaim(ExpenseClaim claim, Long departmentId) {
         if (claim == null || departmentId == null) {
             return false;
         }
         String month = claim.getBudgetMonth() != null ? claim.getBudgetMonth() : YearMonth.now(SHANGHAI).toString();
-        // 先在无间隙锁状态下确保当月预算行已由独立事务落库提交，避免外层 FOR UPDATE 间隙锁阻塞自身 REQUIRES_NEW 插入
+        // 若外层尚未开启事务，则在进入主事务前串行初始化并提交当月预算行（零连接池嵌套与 InnoDB S->X 死锁）
         ensureDepartmentMonthInitialized(departmentId, month);
-        DepartmentBudget budget = budgetRepository.lockByDepartmentIdAndBudgetMonth(departmentId, month)
-                .orElse(null);
-        if (budget == null) {
-            claim.updateBudgetState(month, ExpenseClaim.BUDGET_NONE);
-            return false;
-        }
-        boolean exceeded = budget.freeze(claim.getClaimAmount());
-        budgetRepository.save(budget);
-        claim.updateBudgetState(month, ExpenseClaim.BUDGET_FROZEN);
-        return exceeded;
+        Boolean exceeded = requiredTxTemplate.execute(status -> {
+            DepartmentBudget budget = budgetRepository.lockByDepartmentIdAndBudgetMonth(departmentId, month)
+                    .orElse(null);
+            if (budget == null) {
+                claim.updateBudgetState(month, ExpenseClaim.BUDGET_NONE);
+                return false;
+            }
+            boolean isOver = budget.freeze(claim.getClaimAmount());
+            budgetRepository.save(budget);
+            claim.updateBudgetState(month, ExpenseClaim.BUDGET_FROZEN);
+            return isOver;
+        });
+        return Boolean.TRUE.equals(exceeded);
     }
 
     @Transactional
@@ -129,22 +152,34 @@ public class DepartmentBudgetService {
         if (departmentId == null || month == null || month.isBlank()) {
             return;
         }
-        if (budgetRepository.findByDepartmentIdAndBudgetMonth(departmentId, month).isPresent()) {
+        // 热路径：标量 exists 不污染 Hibernate 一级缓存，不持锁
+        if (budgetRepository.existsByDepartmentIdAndBudgetMonth(departmentId, month)) {
             return;
         }
-        try {
-            newTxTemplate.executeWithoutResult(status -> {
-                if (budgetRepository.findByDepartmentIdAndBudgetMonth(departmentId, month).isEmpty()) {
-                    BigDecimal inheritedLimit = budgetRepository
-                            .findTopByDepartmentIdOrderByBudgetMonthDesc(departmentId)
-                            .map(DepartmentBudget::getMonthlyLimit)
-                            .orElseGet(() -> defaultLimitForDept(departmentId));
-                    budgetRepository.save(DepartmentBudget.create(departmentId, month, inheritedLimit));
-                }
-            });
-        } catch (DataIntegrityViolationException ignored) {
-            // 并发初始化同一 (department_id, budget_month) 唯一键冲突时静默忽略
+        // 若当前已在业务事务内，直接同事务 INSERT IGNORE（绝不嵌套 REQUIRES_NEW）
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            insertIgnoreMonthIfMissing(departmentId, month);
+            return;
         }
+        // 冷启动跨月初始化：按 (deptId:month) 串行化提交，避免并发 INSERT IGNORE 产生 S->X 锁升级死锁
+        Object lock = monthInitLocks.computeIfAbsent(departmentId + ":" + month, ignored -> new Object());
+        synchronized (lock) {
+            if (budgetRepository.existsByDepartmentIdAndBudgetMonth(departmentId, month)) {
+                return;
+            }
+            requiredTxTemplate.executeWithoutResult(status -> insertIgnoreMonthIfMissing(departmentId, month));
+        }
+    }
+
+    private void insertIgnoreMonthIfMissing(Long departmentId, String month) {
+        if (budgetRepository.existsByDepartmentIdAndBudgetMonth(departmentId, month)) {
+            return;
+        }
+        BigDecimal inheritedLimit = budgetRepository
+                .findTopByDepartmentIdOrderByBudgetMonthDesc(departmentId)
+                .map(DepartmentBudget::getMonthlyLimit)
+                .orElseGet(() -> defaultLimitForDept(departmentId));
+        budgetRepository.insertIgnoreMonthBudget(departmentId, month, inheritedLimit);
     }
 
     private static BigDecimal defaultLimitForDept(Long deptId) {

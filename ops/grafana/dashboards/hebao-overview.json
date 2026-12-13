@@ -36,7 +36,7 @@
       "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "hebao-prometheus" },
       "targets": [
-        { "expr": "max(hebao_claims_persisted_total) or sum(hebao_claims_submitted_total)", "refId": "A" }
+        { "expr": "max(hebao_claims_persisted) or sum(hebao_claims_submitted_total)", "refId": "A" }
       ],
       "fieldConfig": { "defaults": { "unit": "short" } }
     },
@@ -47,7 +47,7 @@
       "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "hebao-prometheus" },
       "targets": [
-        { "expr": "max(hebao_risk_hits_persisted_total) or sum(hebao_risk_hits_total)", "refId": "A" }
+        { "expr": "max(hebao_risk_hits_persisted) or sum(hebao_risk_hits_total)", "refId": "A" }
       ],
       "fieldConfig": { "defaults": { "unit": "short" } }
     },
@@ -79,14 +79,19 @@
     {
       "id": 6,
       "type": "timeseries",
-      "title": "混合识票引擎耗时与模式监控",
+      "title": "混合识票引擎耗时与 P95 分位监控",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
       "datasource": { "type": "prometheus", "uid": "hebao-prometheus" },
       "targets": [
         {
-          "expr": "(rate(hebao_recognition_duration_seconds_sum[5m]) / (rate(hebao_recognition_duration_seconds_count[5m]) > 0)) or (hebao_recognition_duration_seconds_max >= 0)",
-          "legendFormat": "{{mode}} 耗时",
+          "expr": "histogram_quantile(0.95, sum(rate(hebao_recognition_duration_seconds_bucket[5m])) by (le)) or vector(0)",
+          "legendFormat": "全局 P95 识票延迟",
           "refId": "A"
+        },
+        {
+          "expr": "(rate(hebao_recognition_duration_seconds_sum[5m]) / (rate(hebao_recognition_duration_seconds_count[5m]) > 0)) or (hebao_recognition_duration_seconds_max >= 0)",
+          "legendFormat": "{{mode}} 均值/峰值",
+          "refId": "B"
         }
       ],
       "fieldConfig": { "defaults": { "unit": "s" } }
@@ -94,12 +99,12 @@
     {
       "id": 7,
       "type": "bargauge",
-      "title": "各风控规则实时命中分布 (R001-R014)",
+      "title": "各风控规则累计命中分布 (R001-R014)",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 13 },
       "datasource": { "type": "prometheus", "uid": "hebao-prometheus" },
       "targets": [
         {
-          "expr": "sum by (ruleCode, level) (hebao_risk_hits_total)",
+          "expr": "sum by (ruleCode, level) (hebao_risk_hits_persisted_by_rule > 0) or sum by (ruleCode, level) (hebao_risk_hits_total)",
           "legendFormat": "{{ruleCode}} ({{level}})",
           "refId": "A"
         }

@@ -33,6 +33,7 @@ public class ActuatorBrowserAcceptFilter extends OncePerRequestFilter {
         String accept = request.getHeader(HttpHeaders.ACCEPT);
         if (uri != null
                 && uri.startsWith("/actuator")
+                && !uri.startsWith("/actuator/prometheus")
                 && accept != null
                 && accept.contains(MediaType.TEXT_HTML_VALUE)
                 && !accept.contains("application/vnd.spring-boot.actuator")) {

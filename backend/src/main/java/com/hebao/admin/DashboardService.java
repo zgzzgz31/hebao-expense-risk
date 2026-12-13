@@ -105,6 +105,14 @@ public class DashboardService {
 
     public RiskGraphView riskGraph() {
         Long scopeDeptId = resolveDashboardDepartmentScope();
+        return getOrComputeRiskGraph(scopeDeptId, null, null);
+    }
+
+    private RiskGraphView getOrComputeRiskGraph(
+            Long scopeDeptId,
+            Map<Long, String> preloadedTypeNames,
+            Map<Long, BigDecimal> preloadedTypeLimits
+    ) {
         String cacheKey = GRAPH_CACHE_PREFIX + (scopeDeptId == null ? "ALL" : "DEPT_" + scopeDeptId);
         try {
             String cached = redis.opsForValue().get(cacheKey);
@@ -115,12 +123,18 @@ public class DashboardService {
             log.debug("读取反舞弊图谱短缓存降级: {}", exception.getMessage());
         }
 
-        Map<Long, String> typeNames = new HashMap<>();
-        Map<Long, BigDecimal> typeLimits = new HashMap<>();
-        expenseTypeRepository.findAll().forEach(t -> {
-            typeNames.put(t.getId(), t.getName());
-            typeLimits.put(t.getId(), t.getLimitAmount());
-        });
+        Map<Long, String> typeNames = preloadedTypeNames;
+        Map<Long, BigDecimal> typeLimits = preloadedTypeLimits;
+        if (typeNames == null || typeLimits == null) {
+            typeNames = new HashMap<>();
+            typeLimits = new HashMap<>();
+            Map<Long, String> finalNames = typeNames;
+            Map<Long, BigDecimal> finalLimits = typeLimits;
+            expenseTypeRepository.findAll().forEach(t -> {
+                finalNames.put(t.getId(), t.getName());
+                finalLimits.put(t.getId(), t.getLimitAmount());
+            });
+        }
         RiskGraphView fresh = buildRiskGraphSql(scopeDeptId, typeNames, typeLimits);
         try {
             redis.opsForValue().set(cacheKey, objectMapper.writeValueAsString(fresh), CACHE_TTL);
@@ -238,8 +252,10 @@ public class DashboardService {
                 })
                 .toList();
 
-        double autoPassRate = totalClaims > 0
-                ? BigDecimal.valueOf(autoPassCount * 100.0 / totalClaims).setScale(1, RoundingMode.HALF_UP).doubleValue()
+        long recognizingCount = byStatus.getOrDefault(ExpenseClaim.RECOGNIZING, 0L);
+        long evaluatedClaims = Math.max(0L, totalClaims - recognizingCount);
+        double autoPassRate = evaluatedClaims > 0
+                ? BigDecimal.valueOf(autoPassCount * 100.0 / evaluatedClaims).setScale(1, RoundingMode.HALF_UP).doubleValue()
                 : 0.0;
         double avgBudgetUsage = deptBudgets.isEmpty()
                 ? 0.0
@@ -255,7 +271,7 @@ public class DashboardService {
                 rejectedCount
         );
 
-        RiskGraphView graph = buildRiskGraphSql(scopeDeptId, typeNames, typeLimits);
+        RiskGraphView graph = getOrComputeRiskGraph(scopeDeptId, typeNames, typeLimits);
 
         return new DashboardView(
                 totalClaims,

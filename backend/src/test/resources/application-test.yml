@@ -22,6 +22,7 @@ hebao:
   jwt:
     secret: hebao-test-jwt-secret-isolated-32bytes-key
     expiration-minutes: 30
+    refresh-grace-seconds: 0
   minio:
     endpoint: ${TEST_MINIO_ENDPOINT:http://localhost:9000}
     public-endpoint: ${TEST_MINIO_PUBLIC_ENDPOINT:http://localhost:9000}

@@ -20,6 +20,9 @@ public interface RiskHitRepository extends JpaRepository<RiskHitRecord, Long> {
     @Query("select r.ruleCode, count(r) from RiskHitRecord r group by r.ruleCode order by r.ruleCode asc")
     List<Object[]> countByRuleCode();
 
+    @Query("select r.ruleCode, r.level, count(r) from RiskHitRecord r group by r.ruleCode, r.level order by r.ruleCode asc")
+    List<Object[]> countByRuleCodeAndLevel();
+
     @Query(value = """
             SELECT r.rule_code, COUNT(*) AS cnt
             FROM risk_hit r

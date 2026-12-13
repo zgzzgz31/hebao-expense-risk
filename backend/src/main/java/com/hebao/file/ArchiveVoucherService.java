@@ -40,15 +40,19 @@ import org.springframework.stereotype.Service;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 /**
@@ -136,80 +140,89 @@ public class ArchiveVoucherService {
         List<RiskHitRecord> hits = claim.getId() == null ? List.of() : riskHitRepository.findByClaimId(claim.getId());
         List<OperationLog> logs = claim.getId() == null ? List.of() : operationLogRepository.findByClaimIdOrderByCreatedAtAsc(claim.getId());
 
+        // 批量预取审批轨迹操作人，彻底消除 N+1 SQL 查询
+        Set<Long> operatorIds = new LinkedHashSet<>();
+        for (OperationLog opLog : logs) {
+            if (opLog.getOperatorId() != null) {
+                operatorIds.add(opLog.getOperatorId());
+            }
+        }
+        Map<Long, String> operatorNames = new HashMap<>();
+        if (!operatorIds.isEmpty()) {
+            appUserRepository.findAllById(operatorIds).forEach(u -> operatorNames.put(u.getId(), u.getDisplayName()));
+        }
+
         try (PDDocument doc = new PDDocument();
              FontBundle fonts = loadCjkFont(doc);
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            PDPage page = new PDPage(PDRectangle.A4);
-            doc.addPage(page);
-
-            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
-                float y = 790f;
-                y = writeLine(cs, fonts, 16, 48, y, "企业智能报销电子归档凭证 / Expense Reimbursement Voucher");
-                y -= 8;
-                y = writeLine(cs, fonts, 10, 48, y, "报销单号: " + safe(claim.getClaimNo()) + "    状态: " + safe(claim.getStatus())
+            try (PdfPageWriter writer = new PdfPageWriter(doc, fonts, safe(claim.getClaimNo()))) {
+                writer.writeLine(16, 48f, "企业智能报销电子归档凭证 / Expense Reimbursement Voucher");
+                writer.advance(8f);
+                writer.writeLine(10, 48f, "报销单号: " + safe(claim.getClaimNo()) + "    状态: " + safe(claim.getStatus())
                         + "    预算月: " + safe(claim.getBudgetMonth()) + " (" + safe(claim.getBudgetState()) + ")");
-                y = writeLine(cs, fonts, 10, 48, y, "申请人: " + safe(applicantName) + " (" + safe(deptName) + ")    主费用类型: "
+                writer.writeLine(10, 48f, "申请人: " + safe(applicantName) + " (" + safe(deptName) + ")    主费用类型: "
                         + safe(typeNames.getOrDefault(claim.getExpenseTypeId(), "")) + "    申报总额: CNY " + claim.getClaimAmount());
-                y = writeLine(cs, fonts, 10, 48, y, "报销事由: " + safe(claim.getReason()));
+                writer.writeLine(10, 48f, "报销事由: " + safe(claim.getReason()));
                 if (claim.getPaymentRef() != null) {
                     String refToPrint = maskSensitive
                             ? DataMaskingUtil.maskBankRef(claim.getPaymentRef())
                             : claim.getPaymentRef();
-                    y = writeLine(cs, fonts, 10, 48, y, "打款凭证号: " + safe(refToPrint) + "    打款时间: "
+                    writer.writeLine(10, 48f, "打款凭证号: " + safe(refToPrint) + "    打款时间: "
                             + (claim.getPaidAt() == null ? "-" : TIME_FMT.format(claim.getPaidAt())));
                 }
                 if (claim.getSemanticSummary() != null) {
-                    y = writeLine(cs, fonts, 10, 48, y, "AI 语义结论: " + safe(claim.getSemanticSummary()));
+                    writer.writeLine(10, 48f, "AI 语义结论: " + safe(claim.getSemanticSummary()));
                 }
 
-                y -= 10;
-                y = writeLine(cs, fonts, 12, 48, y, "1. 费用明细 (" + items.size() + ")");
-                for (int i = 0; i < items.size() && y > 120; i++) {
-                    ClaimItem item = items.get(i);
-                    y = writeLine(cs, fonts, 9, 56, y, (i + 1) + ". [" + safe(typeNames.getOrDefault(item.getExpenseTypeId(), ""))
-                            + "] CNY " + item.getAmount() + "  日期: " + (item.getOccurredDate() == null ? "-" : item.getOccurredDate())
-                            + "  说明: " + safe(item.getDescription()));
+                writer.advance(10f);
+                writer.writeLine(12, 48f, "1. 费用明细 (" + items.size() + ")");
+                if (items.isEmpty()) {
+                    writer.writeLine(9, 56f, "无独立费用明细记录");
+                } else {
+                    for (int i = 0; i < items.size(); i++) {
+                        ClaimItem item = items.get(i);
+                        writer.writeLine(9, 56f, (i + 1) + ". [" + safe(typeNames.getOrDefault(item.getExpenseTypeId(), ""))
+                                + "] CNY " + item.getAmount() + "  日期: " + (item.getOccurredDate() == null ? "-" : item.getOccurredDate())
+                                + "  说明: " + safe(item.getDescription()));
+                    }
                 }
 
-                y -= 8;
-                y = writeLine(cs, fonts, 12, 48, y, "2. 发票清单 (" + invoices.size() + ")");
-                for (int i = 0; i < invoices.size() && y > 120; i++) {
+                writer.advance(8f);
+                writer.writeLine(12, 48f, "2. 发票清单 (" + invoices.size() + ")");
+                for (int i = 0; i < invoices.size(); i++) {
                     InvoiceRecord inv = invoices.get(i);
                     String shaPrefix = inv.getFileSha256() != null && inv.getFileSha256().length() >= 16
                             ? inv.getFileSha256().substring(0, 16) + "..."
                             : safe(inv.getFileSha256());
-                    y = writeLine(cs, fonts, 9, 56, y, (i + 1) + ". 号码: " + safe(inv.effectiveNumber())
+                    writer.writeLine(9, 56f, (i + 1) + ". 号码: " + safe(inv.effectiveNumber())
                             + "  购方: " + safe(inv.effectiveBuyerName())
                             + "  价税合计: CNY " + (inv.effectiveTotal() == null ? "-" : inv.effectiveTotal())
                             + "  SHA256: " + shaPrefix);
                 }
 
-                y -= 8;
-                y = writeLine(cs, fonts, 12, 48, y, "3. 风控命中结论 (风险评分: " + claim.getRiskScore() + ")");
+                writer.advance(8f);
+                writer.writeLine(12, 48f, "3. 风控命中结论 (风险评分: " + claim.getRiskScore() + ")");
                 if (hits.isEmpty()) {
-                    y = writeLine(cs, fonts, 9, 56, y, "未命中任何风险规则");
+                    writer.writeLine(9, 56f, "未命中任何风险规则");
                 } else {
-                    for (int i = 0; i < hits.size() && y > 100; i++) {
-                        RiskHitRecord hit = hits.get(i);
+                    for (RiskHitRecord hit : hits) {
                         String hitMsg = maskSensitive
                                 ? DataMaskingUtil.maskEmbeddedTaxNos(hit.getMessage())
                                 : hit.getMessage();
-                        y = writeLine(cs, fonts, 9, 56, y, "- [" + safe(hit.getRuleCode()) + "/" + hit.getLevel() + "] " + safe(hitMsg));
+                        writer.writeLine(9, 56f, "- [" + safe(hit.getRuleCode()) + "/" + hit.getLevel() + "] " + safe(hitMsg));
                     }
                 }
 
-                y -= 8;
-                y = writeLine(cs, fonts, 12, 48, y, "4. 全流程审批轨迹");
+                writer.advance(8f);
+                writer.writeLine(12, 48f, "4. 全流程审批轨迹 (" + logs.size() + ")");
                 for (OperationLog opLog : logs) {
-                    if (y < 60) {
-                        break;
-                    }
-                    String operator = opLog.getOperatorId() == null ? "系统"
-                            : appUserRepository.findById(opLog.getOperatorId()).map(AppUser::getDisplayName).orElse("系统");
+                    String operator = opLog.getOperatorId() == null
+                            ? "系统"
+                            : operatorNames.getOrDefault(opLog.getOperatorId(), "系统");
                     String opDetail = maskSensitive
                             ? maskVoucherOpDetail(opLog.getAction(), opLog.getDetail())
                             : opLog.getDetail();
-                    y = writeLine(cs, fonts, 9, 56, y, TIME_FMT.format(opLog.getCreatedAt()) + "  " + safe(operator)
+                    writer.writeLine(9, 56f, TIME_FMT.format(opLog.getCreatedAt()) + "  " + safe(operator)
                             + "  [" + safe(opLog.getAction()) + "]  " + safe(opDetail));
                 }
             }
@@ -275,15 +288,8 @@ public class ArchiveVoucherService {
 
     public InputStream openVoucherStream(ExpenseClaim claim, boolean maskSensitive) {
         if (maskSensitive) {
-            String maskedKey = generateAndStore(claim, true);
-            try {
-                return minioClient.getObject(GetObjectArgs.builder()
-                        .bucket(minioProperties.bucket())
-                        .object(maskedKey)
-                        .build());
-            } catch (Exception exception) {
-                throw new BusinessException(500, "读取电子归档凭证失败");
-            }
+            // 脱敏凭证按需在内存中实时渲染返回，不向 MinIO 写入冗余脱敏副本
+            return new ByteArrayInputStream(generatePdfBytes(claim, true));
         }
         String key = claim.getVoucherObjectKey();
         if (key == null || key.isBlank()) {
@@ -328,17 +334,103 @@ public class ArchiveVoucherService {
         return masked;
     }
 
-    private static float writeLine(PDPageContentStream cs, FontBundle fonts, int size, float x, float y, String text) throws Exception {
-        String sanitized = sanitizeForFont(fonts.font(), fonts.cjkSupported() ? safe(text) : toAsciiSafe(safe(text)));
-        if (sanitized.length() > 110) {
-            sanitized = sanitized.substring(0, 110) + "...";
+    private static final class PdfPageWriter implements AutoCloseable {
+        private static final float PAGE_WIDTH = PDRectangle.A4.getWidth();
+        private static final float MARGIN_RIGHT = 48f;
+        private static final float TOP_Y = 790f;
+        private static final float BOTTOM_Y = 54f;
+
+        private final PDDocument doc;
+        private final FontBundle fonts;
+        private final String claimNo;
+        private PDPageContentStream cs;
+        private float y;
+        private int pageNo = 0;
+
+        PdfPageWriter(PDDocument doc, FontBundle fonts, String claimNo) throws IOException {
+            this.doc = doc;
+            this.fonts = fonts;
+            this.claimNo = claimNo;
+            openNewPage();
         }
-        cs.beginText();
-        cs.setFont(fonts.font(), size);
-        cs.newLineAtOffset(x, y);
-        cs.showText(sanitized);
-        cs.endText();
-        return y - (size + 6);
+
+        private void openNewPage() throws IOException {
+            if (cs != null) {
+                cs.close();
+            }
+            PDPage page = new PDPage(PDRectangle.A4);
+            doc.addPage(page);
+            cs = new PDPageContentStream(doc, page);
+            pageNo++;
+            y = TOP_Y;
+            if (pageNo > 1) {
+                drawRawLine(8, 48f, "报销电子归档凭证（续页 " + pageNo + "） - 单号: " + claimNo);
+                y -= 6f;
+            }
+        }
+
+        void advance(float delta) {
+            y -= delta;
+        }
+
+        void writeLine(int fontSize, float x, String text) throws IOException {
+            String sanitized = sanitizeForFont(fonts.font(), fonts.cjkSupported() ? safe(text) : toAsciiSafe(safe(text)));
+            float maxWidth = Math.max(120f, PAGE_WIDTH - x - MARGIN_RIGHT);
+            List<String> lines = wrapByFontWidth(fonts.font(), fontSize, sanitized, maxWidth);
+            float lineHeight = fontSize + 6f;
+            for (String line : lines) {
+                if (y - lineHeight < BOTTOM_Y) {
+                    openNewPage();
+                }
+                drawRawLine(fontSize, x, line);
+            }
+        }
+
+        private void drawRawLine(int fontSize, float x, String line) throws IOException {
+            cs.beginText();
+            cs.setFont(fonts.font(), fontSize);
+            cs.newLineAtOffset(x, y);
+            cs.showText(line);
+            cs.endText();
+            y -= (fontSize + 6f);
+        }
+
+        private static List<String> wrapByFontWidth(PDFont font, int fontSize, String text, float maxWidth) {
+            if (text == null || text.isEmpty()) {
+                return List.of("");
+            }
+            List<String> lines = new ArrayList<>();
+            StringBuilder current = new StringBuilder();
+            float currentWidth = 0f;
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                float charWidth;
+                try {
+                    charWidth = font.getStringWidth(String.valueOf(c)) / 1000f * fontSize;
+                } catch (Exception ignored) {
+                    charWidth = fontSize * 0.6f;
+                }
+                if (!current.isEmpty() && currentWidth + charWidth > maxWidth) {
+                    lines.add(current.toString());
+                    current.setLength(0);
+                    currentWidth = 0f;
+                }
+                current.append(c);
+                currentWidth += charWidth;
+            }
+            if (!current.isEmpty()) {
+                lines.add(current.toString());
+            }
+            return lines;
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (cs != null) {
+                cs.close();
+                cs = null;
+            }
+        }
     }
 
     private static String sanitizeForFont(PDFont font, String text) {

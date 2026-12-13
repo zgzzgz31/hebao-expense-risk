@@ -1,5 +1,6 @@
 package com.hebao.admin;
 
+import com.hebao.claim.ClaimService;
 import com.hebao.common.ApiResponse;
 import com.hebao.notify.NotificationService;
 import com.hebao.outbox.OutboxEvent;
@@ -232,9 +233,27 @@ public class AdminController {
         return ApiResponse.ok(adminService.stats());
     }
 
-    @GetMapping("/notifications")
+    @GetMapping(value = "/notifications", params = "!page")
     public ApiResponse<List<NotificationService.NoticeView>> notifications() {
         return ApiResponse.ok(notificationService.list());
+    }
+
+    @GetMapping(value = "/notifications", params = "page")
+    public ApiResponse<ClaimService.PageResult<NotificationService.NoticeView>> notificationsPage(
+            @RequestParam(defaultValue = "false") boolean unreadOnly,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size
+    ) {
+        return ApiResponse.ok(notificationService.page(unreadOnly, page, size));
+    }
+
+    @GetMapping("/notifications/page")
+    public ApiResponse<ClaimService.PageResult<NotificationService.NoticeView>> notificationsPageAlias(
+            @RequestParam(defaultValue = "false") boolean unreadOnly,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size
+    ) {
+        return ApiResponse.ok(notificationService.page(unreadOnly, page, size));
     }
 
     @GetMapping("/notifications/unread-count")

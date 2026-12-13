@@ -292,6 +292,12 @@ public class ExpenseClaim {
         this.paidBy = operatorId;
         this.paidAt = Instant.now();
         this.paymentRef = paymentRef;
+        // 失效 APPROVED 阶段可能已懒生成的无流水旧凭证，确保 PAID 后重新归档带打款流水的完整凭证
+        this.voucherObjectKey = null;
+    }
+
+    public void touchUpdatedAt() {
+        this.updatedAt = Instant.now();
     }
 
     public void backdateForDemo(Instant submittedAt, Instant paidAt) {

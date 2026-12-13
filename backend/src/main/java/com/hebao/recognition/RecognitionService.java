@@ -44,6 +44,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.io.InputStream;
 import java.math.BigDecimal;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -174,10 +175,18 @@ public class RecognitionService {
 
             ApplyResult result = self.apply(claimId, extracted, precomputedSemantic);
             if (!result.recognitions().isEmpty()) {
-                invoiceRecognitionRepository.saveAll(result.recognitions());
+                try {
+                    invoiceRecognitionRepository.saveAll(result.recognitions());
+                } catch (Exception mongoEx) {
+                    log.warn("写入 MongoDB 识票记录失败（MySQL 已提交）claimId={}: {}", claimId, mongoEx.getMessage());
+                }
             }
             if (result.auditSnapshot() != null) {
-                riskAuditSnapshotRepository.save(result.auditSnapshot());
+                try {
+                    riskAuditSnapshotRepository.save(result.auditSnapshot());
+                } catch (Exception mongoEx) {
+                    log.warn("写入 MongoDB 风控快照失败（MySQL 已提交）claimId={}: {}", claimId, mongoEx.getMessage());
+                }
             }
         } catch (StateChangedException ignored) {
             // 超时处理已经改了状态，这次识别结果不能写入。
@@ -275,7 +284,32 @@ public class RecognitionService {
     }
 
     public void timeout(Long claimId) {
-        self.markFailure(claimId, "识别超时", "RECOGNITION_TIMEOUT");
+        timeout(claimId, null);
+    }
+
+    public void timeout(Long claimId, Instant messageCreatedAt) {
+        self.markTimeout(claimId, messageCreatedAt);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void markTimeout(Long claimId, Instant messageCreatedAt) {
+        ExpenseClaim claim = expenseClaimRepository.lockById(claimId).orElse(null);
+        if (claim == null || !ExpenseClaim.RECOGNIZING.equals(claim.getStatus())) {
+            return;
+        }
+        // 若单据在旧延迟超时消息发出后被重新触发识票（retryRecognition / DLQ 重放），updatedAt 会推进，忽略旧超时消息防误杀
+        if (messageCreatedAt != null && claim.getUpdatedAt() != null
+                && messageCreatedAt.isBefore(claim.getUpdatedAt().minusSeconds(1))) {
+            log.info("忽略已过期的旧识票超时消息 claimId={} msgAt={} claimUpdatedAt={}",
+                    claimId, messageCreatedAt, claim.getUpdatedAt());
+            return;
+        }
+        claim.moveTo(ExpenseClaim.PENDING_FINANCE, "识别超时");
+        operationLogRepository.save(OperationLog.of(claimId, null, "RECOGNITION_TIMEOUT", "识别超时"));
+        notifyFinance(claim, "识别超时");
+        hebaoMetrics.recordStatusTransition(claim.getStatus());
+        notificationService.pushClaimUpdated(claim.getUserId(), claimId, claim.getClaimNo(), claim.getStatus(), "识别超时");
+        notificationService.pushClaimUpdatedToFinance(claimId, claim.getClaimNo(), claim.getStatus(), "识别超时");
     }
 
     private static InvoiceExtraction withDemoManualTotal(InvoiceExtraction source) {
@@ -425,6 +459,7 @@ public class RecognitionService {
             claim.moveTo(ExpenseClaim.PENDING_FINANCE, reason);
             operationLogRepository.save(OperationLog.of(claimId, null, "TO_FINANCE", reason));
             notifyFinance(claim, "待财务确认：" + reason);
+            notificationService.pushClaimUpdatedToFinance(claimId, claim.getClaimNo(), claim.getStatus(), reason);
         } else {
             invoices.forEach(InvoiceRecord::copyRecognizedToConfirmed);
             occupy(invoices);
@@ -432,6 +467,9 @@ public class RecognitionService {
             if (owner != null) {
                 claim.assignApprover(owner.getManagerId(), 1);
                 notificationService.notifyUser(owner.getManagerId(), claimId, "报销单 " + claim.getClaimNo() + " 待你审批");
+                if (owner.getManagerId() != null) {
+                    notificationService.pushClaimUpdated(owner.getManagerId(), claimId, claim.getClaimNo(), claim.getStatus(), "待你审批");
+                }
             }
             operationLogRepository.save(OperationLog.of(claimId, null, "RECOGNIZED", null));
         }
@@ -490,6 +528,7 @@ public class RecognitionService {
         notifyFinance(claim, reason);
         hebaoMetrics.recordStatusTransition(claim.getStatus());
         notificationService.pushClaimUpdated(claim.getUserId(), claimId, claim.getClaimNo(), claim.getStatus(), reason);
+        notificationService.pushClaimUpdatedToFinance(claimId, claim.getClaimNo(), claim.getStatus(), reason);
     }
 
     @Transactional
@@ -502,15 +541,8 @@ public class RecognitionService {
 
     private void notifyFinance(ExpenseClaim claim, String reason) {
         notificationService.notifyFinance(claim.getId(), "报销单 " + claim.getClaimNo() + " " + reason);
-        Long claimId = claim.getId();
-        TransactionSynchronizationManager.registerSynchronization(
-                new TransactionSynchronization() {
-                    @Override
-                    public void afterCommit() {
-                        claimEventPublisher.publishFinanceRemind(claimId);
-                    }
-                }
-        );
+        // 在当前业务事务内原子写入 Outbox，再由 OutboxRelayService 事务后异步提交有界虚拟线程投递
+        claimEventPublisher.publishFinanceRemind(claim.getId());
     }
 
     private void occupy(List<InvoiceRecord> invoices) {

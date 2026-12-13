@@ -199,6 +199,10 @@
                 <el-tag v-if="isTaxMasked(effectiveVal(activeInvoice, 'confirmedBuyerTaxNo', 'recognizedBuyerTaxNo'))" size="small" type="info" effect="plain" style="margin-left: 6px">已脱敏</el-tag>
               </el-descriptions-item>
               <el-descriptions-item label="销方名称">{{ effectiveVal(activeInvoice, 'confirmedSellerName', 'recognizedSellerName') || '—' }}</el-descriptions-item>
+              <el-descriptions-item label="销方税号" :span="2">
+                <span>{{ effectiveVal(activeInvoice, 'confirmedSellerTaxNo', 'recognizedSellerTaxNo') || '—' }}</span>
+                <el-tag v-if="isTaxMasked(effectiveVal(activeInvoice, 'confirmedSellerTaxNo', 'recognizedSellerTaxNo'))" size="small" type="info" effect="plain" style="margin-left: 6px">已脱敏</el-tag>
+              </el-descriptions-item>
               <el-descriptions-item label="视觉防伪评估" :span="2">
                 <el-tag
                   size="small"
@@ -284,7 +288,7 @@
           </div>
         </div>
         <div v-else class="copilot-placeholder">
-          点击右上角「生成 AI 审单建议」，由 DeepSeek-V4.1-Flash 结合该员工历史报销均值与部门预算自动输出审核研判。
+          点击右上角「生成 AI 审单建议」，由 {{ copilotModelLabel }} 结合该员工历史报销均值与部门预算自动输出审核研判。
         </div>
       </div>
 
@@ -391,12 +395,19 @@ import {
   rejectByManager,
   retryRecognition
 } from '../api'
+import { useAuthStore } from '../stores/auth'
 import { useNoticeStore } from '../stores/notice'
 import { ACTION_META, BUDGET_STATE_META, formatDateTime, formatMoney, RISK_META, RULE_META, STATUS_META } from '../utils/format'
 
 const route = useRoute()
 const router = useRouter()
+const authStore = useAuthStore()
 const noticeStore = useNoticeStore()
+const copilotModelLabel = computed(() =>
+  authStore.systemInfo?.recognitionMode === 'live' && authStore.systemInfo?.recognitionModel
+    ? authStore.systemInfo.recognitionModel
+    : '智能审单引擎'
+)
 
 const loading = ref(false)
 const submitting = ref(false)

@@ -63,6 +63,7 @@ management:
         "[hebao.recognition.duration]": true
       slo:
         "[http.server.requests]": 5ms,10ms,25ms,50ms,100ms,250ms,500ms,1s,2500ms
+        "[hebao.recognition.duration]": 20ms,50ms,100ms,250ms,500ms,1s,2s,5s,10s
 
 logging:
   pattern:
@@ -73,6 +74,7 @@ hebao:
     secret: ${JWT_SECRET:hebao-dev-jwt-secret-change-me-32bytes}
     expiration-minutes: 30
     expiration-hours: 12
+    refresh-grace-seconds: 8
   minio:
     endpoint: ${HEBAO_MINIO_ENDPOINT:http://localhost:9000}
     public-endpoint: ${HEBAO_MINIO_PUBLIC_ENDPOINT:http://localhost:9000}

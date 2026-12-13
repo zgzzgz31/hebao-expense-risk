@@ -29,4 +29,16 @@ public interface UploadedFileRepository extends JpaRepository<UploadedFile, Long
     int detachFromClaim(Long claimId, Collection<Long> ids);
 
     List<UploadedFile> findByClaimIdIsNullAndCreatedAtBefore(Instant createdAt);
+
+    @Query(value = """
+            SELECT uf.*
+            FROM uploaded_file uf
+            WHERE uf.claim_id IS NULL
+              AND uf.created_at < :cutoff
+              AND NOT EXISTS (SELECT 1 FROM invoice_wallet iw WHERE iw.uploaded_file_id = uf.id)
+              AND NOT EXISTS (SELECT 1 FROM invoice inv WHERE inv.file_object_key = uf.object_key)
+            ORDER BY uf.id ASC
+            LIMIT :limit
+            """, nativeQuery = true)
+    List<UploadedFile> findOrphanCandidates(Instant cutoff, int limit);
 }

@@ -1,6 +1,7 @@
 package com.hebao.recognition;
 
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDDocumentInformation;
 import org.apache.pdfbox.pdmodel.PDPage;
@@ -23,6 +24,8 @@ import java.util.Calendar;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -44,6 +47,10 @@ public class PdfDigitalInvoiceParser {
     private static final List<String> EDITOR_KEYWORDS = List.of(
             "acrobat", "foxit", "wps", "pdfescape", "sejda", "ilovepdf", "nitro", "phantompdf", "pdfelement", "libreoffice"
     );
+    private static final float TARGET_RENDER_DPI = 180f;
+    private static final float MIN_RENDER_DPI = 36f;
+    private static final int MAX_RENDER_DIMENSION_PX = 2400;
+    private static final Semaphore RENDER_SEMAPHORE = new Semaphore(4);
 
     public Optional<InvoiceExtraction> tryParse(byte[] pdfBytes) {
         if (pdfBytes == null || pdfBytes.length == 0) {
@@ -171,23 +178,42 @@ public class PdfDigitalInvoiceParser {
     static TamperAssessment assessPdfIntegrity(PDDocument document, byte[] pdfBytes) {
         try {
             List<PDSignature> signatures = document.getSignatureDictionaries();
+            boolean hasEmptyOrInvalidSigDict = false;
             if (signatures != null && !signatures.isEmpty()) {
+                boolean hasValidCoveredSignature = false;
+                long maxSignedEnd = 0L;
                 for (PDSignature sig : signatures) {
                     int[] byteRange = sig.getByteRange();
-                    if (byteRange != null && byteRange.length == 4) {
-                        long signedEnd = (long) byteRange[2] + (long) byteRange[3];
-                        // 若签名覆盖范围之后仍被追加超过尾部空白的增量对象，判定为签章后二次篡改
-                        if (signedEnd > 0 && pdfBytes.length - signedEnd > 64) {
-                            return new TamperAssessment(85, "PDF 电子签章后存在增量字节篡改，疑似伪造改字");
-                        }
+                    boolean hasContents = sig.getCOSObject().getDictionaryObject(COSName.CONTENTS) != null
+                            && sig.getContents() != null
+                            && sig.getContents().length > 0;
+                    if (byteRange == null || byteRange.length != 4 || !hasContents) {
+                        hasEmptyOrInvalidSigDict = true;
+                        continue;
                     }
+                    long start1 = byteRange[0];
+                    long len1 = byteRange[1];
+                    long start2 = byteRange[2];
+                    long len2 = byteRange[3];
+                    long signedEnd = start2 + len2;
+                    // 严格校验 ByteRange 连续性与覆盖范围：必须从文件字节 0 起始，且两段有序不相交且不越界
+                    if (start1 != 0 || len1 <= 0 || start2 <= start1 + len1 || len2 <= 0 || signedEnd > pdfBytes.length) {
+                        return new TamperAssessment(85, "PDF 电子签章 ByteRange 覆盖范围异常，疑似伪造或截断签章");
+                    }
+                    hasValidCoveredSignature = true;
+                    maxSignedEnd = Math.max(maxSignedEnd, signedEnd);
                 }
-                return new TamperAssessment(0, null);
+                if (hasValidCoveredSignature) {
+                    if (pdfBytes.length - maxSignedEnd > 64) {
+                        return new TamperAssessment(85, "PDF 电子签章后存在增量字节篡改，疑似伪造改字");
+                    }
+                    return new TamperAssessment(0, null);
+                }
             }
 
             int eofCount = countEofMarkers(pdfBytes);
             if (eofCount > 1) {
-                return new TamperAssessment(65, "PDF 无税局数字签章且存在多次增量保存痕迹（%%EOF=" + eofCount + "）");
+                return new TamperAssessment(65, "PDF 无有效税局数字签章且存在多次增量保存痕迹（%%EOF=" + eofCount + "）");
             }
 
             PDDocumentInformation info = document.getDocumentInformation();
@@ -196,15 +222,18 @@ public class PdfDigitalInvoiceParser {
                 Calendar modified = info.getModificationDate();
                 if (created != null && modified != null
                         && Math.abs(modified.getTimeInMillis() - created.getTimeInMillis()) > 5_000L) {
-                    return new TamperAssessment(60, "PDF 无电子签章且修改时间与创建时间不一致，疑似二次编辑");
+                    return new TamperAssessment(60, "PDF 无有效电子签章且修改时间与创建时间不一致，疑似二次编辑");
                 }
                 String meta = ((info.getProducer() == null ? "" : info.getProducer()) + " "
                         + (info.getCreator() == null ? "" : info.getCreator())).toLowerCase(Locale.ROOT);
                 for (String kw : EDITOR_KEYWORDS) {
                     if (meta.contains(kw)) {
-                        return new TamperAssessment(60, "PDF 无电子签章且元数据检出编辑器痕迹（" + kw + "）");
+                        return new TamperAssessment(60, "PDF 无有效电子签章且元数据检出编辑器痕迹（" + kw + "）");
                     }
                 }
+            }
+            if (hasEmptyOrInvalidSigDict) {
+                return new TamperAssessment(55, "PDF 存在空签章字典（缺少有效 ByteRange 或签名内容），疑似伪造或已剥离签章");
             }
             return new TamperAssessment(0, null);
         } catch (Exception ignored) {
@@ -224,15 +253,48 @@ public class PdfDigitalInvoiceParser {
     }
 
     public byte[] renderFirstPageToPng(byte[] pdfBytes) {
-        try (PDDocument document = Loader.loadPDF(pdfBytes);
-             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            PDFRenderer renderer = new PDFRenderer(document);
-            BufferedImage image = renderer.renderImageWithDPI(0, 180f);
-            ImageIO.write(image, "png", out);
-            return out.toByteArray();
+        boolean acquired = false;
+        try {
+            acquired = RENDER_SEMAPHORE.tryAcquire(15, TimeUnit.SECONDS);
+            if (!acquired) {
+                throw new RecognitionException("PDF 渲染并发队列繁忙，请稍后重试", true, null);
+            }
+            try (PDDocument document = Loader.loadPDF(pdfBytes);
+                 ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                if (document.getNumberOfPages() == 0) {
+                    throw new RecognitionException("PDF 不包含有效页面", false, null);
+                }
+                PDPage firstPage = document.getPage(0);
+                float effectiveDpi = computeSafeRenderDpi(firstPage);
+                PDFRenderer renderer = new PDFRenderer(document);
+                BufferedImage image = renderer.renderImageWithDPI(0, effectiveDpi);
+                ImageIO.write(image, "png", out);
+                return out.toByteArray();
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new RecognitionException("PDF 渲染被中断", true, interrupted);
         } catch (IOException exception) {
             throw new RecognitionException("PDF 渲染为图片失败", false, exception);
+        } finally {
+            if (acquired) {
+                RENDER_SEMAPHORE.release();
+            }
         }
+    }
+
+    static float computeSafeRenderDpi(PDPage page) {
+        PDRectangle box = page.getCropBox() != null ? page.getCropBox() : page.getMediaBox();
+        if (box == null || box.getWidth() <= 0 || box.getHeight() <= 0) {
+            return TARGET_RENDER_DPI;
+        }
+        float maxPoints = Math.max(box.getWidth(), box.getHeight());
+        float expectedMaxPx = (maxPoints / 72f) * TARGET_RENDER_DPI;
+        if (expectedMaxPx <= MAX_RENDER_DIMENSION_PX) {
+            return TARGET_RENDER_DPI;
+        }
+        float scaled = TARGET_RENDER_DPI * (MAX_RENDER_DIMENSION_PX / expectedMaxPx);
+        return Math.max(MIN_RENDER_DPI, scaled);
     }
 
     private static String matchGroup(Pattern pattern, String text, int group) {

@@ -106,6 +106,35 @@ export const useAuthStore = defineStore('auth', () => {
     window.addEventListener('hebao:token-refreshed', (event) => {
       syncTokens(event.detail?.token, event.detail?.refreshToken)
     })
+    window.addEventListener('storage', (event) => {
+      if (event.key === 'token' || event.key === null) {
+        const nextToken = localStorage.getItem('token') || ''
+        if (!nextToken) {
+          token.value = ''
+          refreshToken.value = ''
+          user.value = null
+          window.dispatchEvent(new CustomEvent('hebao:auth-logged-out'))
+          if (window.location.pathname !== '/login') {
+            window.location.href = '/login'
+          }
+          return
+        }
+        if (nextToken !== token.value) {
+          const nextRefresh = localStorage.getItem('refreshToken') || ''
+          syncTokens(nextToken, nextRefresh)
+          user.value = readStoredUser()
+          window.dispatchEvent(
+            new CustomEvent('hebao:token-refreshed', {
+              detail: { token: nextToken, refreshToken: nextRefresh }
+            })
+          )
+        }
+      } else if (event.key === 'refreshToken') {
+        refreshToken.value = event.newValue || ''
+      } else if (event.key === 'userProfile') {
+        user.value = readStoredUser()
+      }
+    })
   }
 
   return {

@@ -154,13 +154,7 @@ public class ClaimService {
                 return new ClaimCreated(found.getId(), found.getClaimNo(), found.getStatus());
             }
         }
-        String debounceKey = "submit:debounce:" + user.getId();
-        Boolean first = redis.opsForValue().setIfAbsent(debounceKey, "1", Duration.ofSeconds(10));
-        if (!Boolean.TRUE.equals(first)) {
-            throw new BusinessException(400, "请勿频繁提交");
-        }
-        rateLimiter.checkLimit("rate:claim:submit:" + user.getId(), 10, 60);
-
+        // 1. 先执行纯参数与费用类型校验，避免无效表单提前消耗 10 秒提单防抖窗口
         List<ClaimItemInput> itemInputs = request.items();
         Long primaryTypeId = request.expenseTypeId();
         if (itemInputs != null && !itemInputs.isEmpty()) {
@@ -182,14 +176,49 @@ public class ClaimService {
                 .filter(ExpenseType::isEnabled)
                 .orElseThrow(() -> new BusinessException(400, "费用类型不存在"));
 
+        if (itemInputs != null && !itemInputs.isEmpty()) {
+            for (ClaimItemInput itemInput : itemInputs) {
+                expenseTypeRepository.findById(itemInput.expenseTypeId())
+                        .filter(ExpenseType::isEnabled)
+                        .orElseThrow(() -> new BusinessException(400, "明细费用类型不存在"));
+            }
+        }
+
         List<Long> fileIds = new ArrayList<>(new LinkedHashSet<>(request.fileIds()));
         if (fileIds.size() != request.fileIds().size()) {
             throw new BusinessException(400, "同一张报销单不能重复选择同一个文件");
         }
+
+        // 2. 若上一笔有效提单仍在防抖冷却期内，立即拦截重复连点
+        String debounceKey = "submit:debounce:" + user.getId();
+        if (Boolean.TRUE.equals(redis.hasKey(debounceKey))) {
+            throw new BusinessException(400, "请勿频繁提交");
+        }
+
         List<UploadedFile> files = uploadedFileRepository.findByIdInAndUploaderIdAndClaimIdIsNull(fileIds, user.getId());
         if (files.size() != fileIds.size()) {
             throw new BusinessException(400, "文件不存在或已使用");
         }
+
+        // 3. 参数与文件均合法后再原子加防抖锁 + 滑动窗口限流，若后续事务回滚则自动释放防抖锁
+        Boolean first = redis.opsForValue().setIfAbsent(debounceKey, "1", Duration.ofSeconds(10));
+        if (!Boolean.TRUE.equals(first)) {
+            throw new BusinessException(400, "请勿频繁提交");
+        }
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    if (status != TransactionSynchronization.STATUS_COMMITTED) {
+                        try {
+                            redis.delete(debounceKey);
+                        } catch (RuntimeException ignored) {
+                        }
+                    }
+                }
+            });
+        }
+        rateLimiter.checkLimit("rate:claim:submit:" + user.getId(), 10, 60);
 
         ExpenseClaim claim = expenseClaimRepository.save(ExpenseClaim.create(
                 claimNumberService.next(),
@@ -204,9 +233,6 @@ public class ClaimService {
 
         if (itemInputs != null && !itemInputs.isEmpty()) {
             for (ClaimItemInput itemInput : itemInputs) {
-                expenseTypeRepository.findById(itemInput.expenseTypeId())
-                        .filter(ExpenseType::isEnabled)
-                        .orElseThrow(() -> new BusinessException(400, "明细费用类型不存在"));
                 claimItemRepository.save(ClaimItem.create(
                         claim.getId(),
                         itemInput.expenseTypeId(),
@@ -245,9 +271,10 @@ public class ClaimService {
         return new ClaimCreated(claim.getId(), claim.getClaimNo(), claim.getStatus());
     }
 
+    @Transactional
     public void retryRecognition(Long id) {
         AppUser user = currentUser.require();
-        ExpenseClaim claim = expenseClaimRepository.findById(id)
+        ExpenseClaim claim = expenseClaimRepository.lockById(id)
                 .orElseThrow(() -> new BusinessException(404, "报销单不存在"));
         if (!claim.getUserId().equals(user.getId())) {
             throw new BusinessException(403, "只能重新识别自己的报销单");
@@ -255,6 +282,9 @@ public class ClaimService {
         if (!ExpenseClaim.RECOGNIZING.equals(claim.getStatus())) {
             throw new BusinessException(400, "只有识别中的报销单可以重新识别");
         }
+        claim.touchUpdatedAt();
+        expenseClaimRepository.save(claim);
+        operationLogRepository.save(OperationLog.of(claim.getId(), user.getId(), "RETRY_RECOGNIZE", "申请人手动重新触发智能识票"));
         claimEventPublisher.publishRecognize(claim.getId());
     }
 
@@ -695,6 +725,7 @@ public class ClaimService {
 
     public AiAssistantService.AuditCopilotView aiCopilot(Long claimId) {
         AppUser user = currentUser.require();
+        rateLimiter.checkLimit("rate:ai:copilot:" + user.getId(), 10, 60);
         ExpenseClaim claim = expenseClaimRepository.findById(claimId)
                 .orElseThrow(() -> new BusinessException(404, "报销单不存在"));
         if (!canView(user, claim)) {

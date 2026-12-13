@@ -64,6 +64,14 @@ http.interceptors.response.use(
       !url.includes('/api/auth/refresh') &&
       !url.includes('/api/auth/logout')
     ) {
+      const failedAuthHeader = original.headers?.Authorization || ''
+      const latestToken = localStorage.getItem('token') || ''
+      if (latestToken && failedAuthHeader && failedAuthHeader !== `Bearer ${latestToken}`) {
+        original._retried = true
+        original.headers = original.headers || {}
+        original.headers.Authorization = `Bearer ${latestToken}`
+        return http(original)
+      }
       const hasRefresh = Boolean(localStorage.getItem('refreshToken'))
       if (hasRefresh) {
         try {
@@ -167,8 +175,8 @@ export function financePayouts() {
   return http.get('/api/finance/payouts')
 }
 
-export function financeHistory() {
-  return http.get('/api/finance/history')
+export function financeHistory(params) {
+  return http.get('/api/finance/history', { params })
 }
 
 export function confirmClaim(id, invoices) {
@@ -203,8 +211,8 @@ export function cancelClaim(id) {
   return http.post(`/api/claims/${id}/cancel`)
 }
 
-export function listNotifications() {
-  return http.get('/api/notifications')
+export function listNotifications(params) {
+  return http.get('/api/notifications', { params })
 }
 
 export function unreadNotificationCount() {
@@ -387,8 +395,8 @@ export function deleteWalletItem(id) {
   return http.delete(`/api/wallet/${id}`)
 }
 
-export function listPaymentBatches() {
-  return http.get('/api/finance/payments/batches')
+export function listPaymentBatches(params) {
+  return http.get('/api/finance/payments/batches', { params })
 }
 
 export function createPaymentBatch(body) {

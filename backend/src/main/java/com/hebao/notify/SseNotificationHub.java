@@ -26,6 +26,7 @@ public class SseNotificationHub {
     private static final String DISCONNECT_EVENT = "__DISCONNECT__";
     private static final Logger log = LoggerFactory.getLogger(SseNotificationHub.class);
     private static final long TIMEOUT_MS = 30 * 60 * 1000L;
+    static final int MAX_CONNECTIONS_PER_USER = 5;
 
     private final Map<Long, CopyOnWriteArrayList<SseEmitter>> emitters = new ConcurrentHashMap<>();
     private final StringRedisTemplate redis;
@@ -38,7 +39,18 @@ public class SseNotificationHub {
 
     public SseEmitter connect(Long userId) {
         SseEmitter emitter = new SseEmitter(TIMEOUT_MS);
-        emitters.computeIfAbsent(userId, ignored -> new CopyOnWriteArrayList<>()).add(emitter);
+        emitters.compute(userId, (uid, existing) -> {
+            CopyOnWriteArrayList<SseEmitter> list = existing == null ? new CopyOnWriteArrayList<>() : existing;
+            while (list.size() >= MAX_CONNECTIONS_PER_USER) {
+                SseEmitter evicted = list.remove(0);
+                try {
+                    evicted.complete();
+                } catch (RuntimeException ignored) {
+                }
+            }
+            list.add(emitter);
+            return list;
+        });
         Runnable cleanup = () -> remove(userId, emitter);
         emitter.onCompletion(cleanup);
         emitter.onTimeout(cleanup);
@@ -156,13 +168,10 @@ public class SseNotificationHub {
     }
 
     private void remove(Long userId, SseEmitter emitter) {
-        List<SseEmitter> list = emitters.get(userId);
-        if (list != null) {
+        emitters.computeIfPresent(userId, (uid, list) -> {
             list.remove(emitter);
-            if (list.isEmpty()) {
-                emitters.remove(userId);
-            }
-        }
+            return list.isEmpty() ? null : list;
+        });
     }
 
     public record BroadcastEnvelope(Long userId, String eventName, Object payload) {

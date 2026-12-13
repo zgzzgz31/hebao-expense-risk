@@ -60,7 +60,7 @@ public class RecognitionListener {
 
     @RabbitListener(queues = RabbitConfig.RECOGNIZE_TIMEOUT, containerFactory = "hebaoListenerContainerFactory")
     public void onTimeout(ClaimMessage message) {
-        withTraceAndIdempotency(message, () -> recognitionService.timeout(message.claimId()));
+        withTraceAndIdempotency(message, () -> recognitionService.timeout(message.claimId(), message.createdAt()));
     }
 
     @RabbitListener(queues = RabbitConfig.FINANCE_REMIND, containerFactory = "hebaoListenerContainerFactory")

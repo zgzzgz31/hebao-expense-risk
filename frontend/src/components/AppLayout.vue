@@ -262,8 +262,19 @@ function onTokenRefreshed() {
   connectSse()
 }
 
+function onAuthLoggedOut() {
+  sseConnected.value = false
+  clearTimeout(reconnectTimer)
+  if (eventSource) {
+    eventSource.close()
+    eventSource = null
+  }
+  notice.reset()
+}
+
 onMounted(async () => {
   window.addEventListener('hebao:token-refreshed', onTokenRefreshed)
+  window.addEventListener('hebao:auth-logged-out', onAuthLoggedOut)
   await Promise.all([auth.fetchSystemInfo(), auth.fetchMe().catch(() => null), notice.refresh()])
   connectSse()
   noticeTimer = setInterval(() => {
@@ -274,6 +285,7 @@ onMounted(async () => {
 onUnmounted(() => {
   disposed = true
   window.removeEventListener('hebao:token-refreshed', onTokenRefreshed)
+  window.removeEventListener('hebao:auth-logged-out', onAuthLoggedOut)
   clearInterval(noticeTimer)
   clearTimeout(reconnectTimer)
   if (eventSource) {

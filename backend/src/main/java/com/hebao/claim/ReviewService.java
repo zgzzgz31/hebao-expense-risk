@@ -6,6 +6,7 @@ import com.hebao.common.BusinessException;
 import com.hebao.common.ConfigCacheService;
 import com.hebao.common.DataMaskingUtil;
 import com.hebao.common.HebaoMetrics;
+import com.hebao.config.PostCommitExecutor;
 import com.hebao.file.ArchiveVoucherService;
 import com.hebao.notify.NotificationService;
 import com.hebao.recognition.RecognitionService;
@@ -19,7 +20,12 @@ import com.hebao.user.CurrentUser;
 import com.hebao.user.Role;
 import com.hebao.wallet.InvoiceWalletService;
 import jakarta.persistence.EntityManager;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
@@ -40,6 +46,11 @@ import java.util.Objects;
 @Service
 public class ReviewService {
 
+    private static final Logger log = LoggerFactory.getLogger(ReviewService.class);
+    private static final List<String> FINANCE_HISTORY_STATUSES = List.of(
+            ExpenseClaim.PAID, ExpenseClaim.PENDING_MANAGER, ExpenseClaim.REJECTED
+    );
+
     private final CurrentUser currentUser;
     private final ExpenseClaimRepository expenseClaimRepository;
     private final ClaimItemRepository claimItemRepository;
@@ -59,6 +70,7 @@ public class ReviewService {
     private final ArchiveVoucherService archiveVoucherService;
     private final InvoiceWalletService invoiceWalletService;
     private final HebaoMetrics hebaoMetrics;
+    private final PostCommitExecutor postCommitExecutor;
     private final TransactionTemplate txTemplate;
 
     public ReviewService(
@@ -81,6 +93,7 @@ public class ReviewService {
             ArchiveVoucherService archiveVoucherService,
             InvoiceWalletService invoiceWalletService,
             HebaoMetrics hebaoMetrics,
+            PostCommitExecutor postCommitExecutor,
             PlatformTransactionManager transactionManager
     ) {
         this.currentUser = currentUser;
@@ -102,6 +115,7 @@ public class ReviewService {
         this.archiveVoucherService = archiveVoucherService;
         this.invoiceWalletService = invoiceWalletService;
         this.hebaoMetrics = hebaoMetrics;
+        this.postCommitExecutor = postCommitExecutor;
         this.txTemplate = new TransactionTemplate(transactionManager);
     }
 
@@ -122,9 +136,24 @@ public class ReviewService {
     public List<ClaimService.ClaimSummary> financeHistory() {
         requireRole(Role.FINANCE);
         return claimService.toSummaries(
-                expenseClaimRepository.findByStatusInOrderBySubmittedAtDesc(
-                        List.of(ExpenseClaim.PAID, ExpenseClaim.PENDING_MANAGER, ExpenseClaim.REJECTED)
-                )
+                expenseClaimRepository.findByStatusInOrderBySubmittedAtDesc(FINANCE_HISTORY_STATUSES)
+        );
+    }
+
+    public ClaimService.PageResult<ClaimService.ClaimSummary> financeHistoryPage(int page, int size) {
+        requireRole(Role.FINANCE);
+        int safePage = Math.max(0, page);
+        int safeSize = Math.min(100, Math.max(1, size));
+        Page<ExpenseClaim> result = expenseClaimRepository.findByStatusIn(
+                FINANCE_HISTORY_STATUSES,
+                PageRequest.of(safePage, safeSize, Sort.by(Sort.Direction.DESC, "submittedAt"))
+        );
+        return new ClaimService.PageResult<>(
+                claimService.toSummaries(result.getContent()),
+                result.getTotalElements(),
+                result.getTotalPages(),
+                result.getNumber(),
+                result.getSize()
         );
     }
 
@@ -225,10 +254,18 @@ public class ReviewService {
                 operationLogRepository.save(OperationLog.of(claimId, finance.getId(), "FINANCE_CONFIRM", null));
                 hebaoMetrics.recordStatusTransition(claim.getStatus());
                 notificationService.pushClaimUpdated(claim.getUserId(), claimId, claim.getClaimNo(), claim.getStatus(), null);
+                if (owner != null && owner.getManagerId() != null) {
+                    notificationService.pushClaimUpdated(owner.getManagerId(), claimId, claim.getClaimNo(), claim.getStatus(), "待你审批");
+                }
+                notificationService.pushClaimUpdatedToFinance(claimId, claim.getClaimNo(), claim.getStatus(), null);
                 TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                     @Override
                     public void afterCommit() {
-                        riskAuditSnapshotRepository.save(evaluation.snapshot());
+                        try {
+                            riskAuditSnapshotRepository.save(evaluation.snapshot());
+                        } catch (Exception exception) {
+                            log.warn("写入 MongoDB 财务核验风控快照失败 claimId={}: {}", claimId, exception.getMessage());
+                        }
                     }
                 });
             });
@@ -253,6 +290,7 @@ public class ReviewService {
         notificationService.notifyUser(claim.getUserId(), claimId, "报销单 " + claim.getClaimNo() + " 已被财务驳回");
         hebaoMetrics.recordStatusTransition(claim.getStatus());
         notificationService.pushClaimUpdated(claim.getUserId(), claimId, claim.getClaimNo(), claim.getStatus(), text);
+        notificationService.pushClaimUpdatedToFinance(claimId, claim.getClaimNo(), claim.getStatus(), text);
     }
 
     @Transactional
@@ -292,6 +330,13 @@ public class ReviewService {
                     "报销单 " + claim.getClaimNo() + " 待你复核审批"
             );
             notificationService.pushClaimUpdated(claim.getUserId(), claimId, claim.getClaimNo(), claim.getStatus(), escalateReason);
+            notificationService.pushClaimUpdatedToUsers(
+                    List.of(manager.getId(), manager.getManagerId()),
+                    claimId,
+                    claim.getClaimNo(),
+                    claim.getStatus(),
+                    escalateReason
+            );
             return;
         }
 
@@ -302,7 +347,14 @@ public class ReviewService {
         notificationService.notifyUser(claim.getUserId(), claimId, "报销单 " + claim.getClaimNo() + " 已审批通过，等待财务打款");
         notificationService.notifyFinance(claimId, "报销单 " + claim.getClaimNo() + " 已审批通过，请安排打款");
         hebaoMetrics.recordStatusTransition(claim.getStatus());
-        notificationService.pushClaimUpdated(claim.getUserId(), claimId, claim.getClaimNo(), claim.getStatus(), null);
+        notificationService.pushClaimUpdatedToUsers(
+                List.of(claim.getUserId(), manager.getId()),
+                claimId,
+                claim.getClaimNo(),
+                claim.getStatus(),
+                null
+        );
+        notificationService.pushClaimUpdatedToFinance(claimId, claim.getClaimNo(), claim.getStatus(), "待打款归档");
     }
 
     /**
@@ -362,7 +414,13 @@ public class ReviewService {
         operationLogRepository.save(OperationLog.of(claimId, manager.getId(), "MANAGER_REJECT", text));
         notificationService.notifyUser(claim.getUserId(), claimId, "报销单 " + claim.getClaimNo() + " 已被审批人驳回");
         hebaoMetrics.recordStatusTransition(claim.getStatus());
-        notificationService.pushClaimUpdated(claim.getUserId(), claimId, claim.getClaimNo(), claim.getStatus(), text);
+        notificationService.pushClaimUpdatedToUsers(
+                List.of(claim.getUserId(), manager.getId()),
+                claimId,
+                claim.getClaimNo(),
+                claim.getStatus(),
+                text
+        );
     }
 
     @Transactional
@@ -386,11 +444,13 @@ public class ReviewService {
         notificationService.notifyUser(claim.getUserId(), claimId, "报销单 " + claim.getClaimNo() + " 已完成打款");
         hebaoMetrics.recordStatusTransition(claim.getStatus());
         notificationService.pushClaimUpdated(claim.getUserId(), claimId, claim.getClaimNo(), claim.getStatus(), DataMaskingUtil.maskBankRef(ref));
+        notificationService.pushClaimUpdatedToFinance(claimId, claim.getClaimNo(), claim.getStatus(), DataMaskingUtil.maskBankRef(ref));
 
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
-                archiveVoucherService.archiveAfterCommitQuietly(claimId);
+                postCommitExecutor.submit("voucher-archive-" + claimId,
+                        () -> archiveVoucherService.archiveAfterCommitQuietly(claimId));
             }
         });
     }
@@ -403,9 +463,11 @@ public class ReviewService {
         if (!claim.getUserId().equals(user.getId())) {
             throw new BusinessException(403, "只能撤回自己的报销单");
         }
-        boolean cancellable = ExpenseClaim.RECOGNIZING.equals(claim.getStatus())
-                || ExpenseClaim.PENDING_FINANCE.equals(claim.getStatus())
-                || (ExpenseClaim.PENDING_MANAGER.equals(claim.getStatus()) && claim.getApprovalStage() <= 1);
+        String previousStatus = claim.getStatus();
+        Long previousApproverId = claim.getCurrentApproverId();
+        boolean cancellable = ExpenseClaim.RECOGNIZING.equals(previousStatus)
+                || ExpenseClaim.PENDING_FINANCE.equals(previousStatus)
+                || (ExpenseClaim.PENDING_MANAGER.equals(previousStatus) && claim.getApprovalStage() <= 1);
         if (!cancellable) {
             throw new BusinessException(400, "当前状态不能撤回");
         }
@@ -416,6 +478,11 @@ public class ReviewService {
         operationLogRepository.save(OperationLog.of(claimId, user.getId(), "CANCEL", null));
         hebaoMetrics.recordStatusTransition(claim.getStatus());
         notificationService.pushClaimUpdated(claim.getUserId(), claimId, claim.getClaimNo(), claim.getStatus(), null);
+        if (ExpenseClaim.PENDING_FINANCE.equals(previousStatus)) {
+            notificationService.pushClaimUpdatedToFinance(claimId, claim.getClaimNo(), claim.getStatus(), "申请人已撤回");
+        } else if (ExpenseClaim.PENDING_MANAGER.equals(previousStatus) && previousApproverId != null) {
+            notificationService.pushClaimUpdated(previousApproverId, claimId, claim.getClaimNo(), claim.getStatus(), "申请人已撤回");
+        }
     }
 
     private BigDecimal largeAmountThreshold() {

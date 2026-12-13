@@ -1,7 +1,7 @@
 <template>
   <div class="page-card">
     <el-tabs v-model="tab" @tab-change="loadTab">
-      <el-tab-pane :label="`待人工核验 (${queue.length})`" name="queue">
+      <el-tab-pane :label="queueLoaded ? `待人工核验 (${queue.length})` : '待人工核验'" name="queue">
         <el-table v-loading="loading" :data="queue" stripe>
           <el-table-column prop="claimNo" label="报销单号" width="155" />
           <el-table-column label="申请人 / 部门" min-width="140">
@@ -31,7 +31,7 @@
         </el-table>
       </el-tab-pane>
 
-      <el-tab-pane :label="`待打款归档 (${payouts.length})`" name="payouts">
+      <el-tab-pane :label="payoutsLoaded ? `待打款归档 (${payouts.length})` : '待打款归档'" name="payouts">
         <div class="batch-bar">
           <span class="batch-info">
             已勾选 <b>{{ selectedPayouts.length }}</b> 笔 · 合计 <b class="num">¥ {{ formatMoney(selectedPayoutSum) }}</b>
@@ -67,7 +67,7 @@
         </el-table>
       </el-tab-pane>
 
-      <el-tab-pane :label="`付款批次与银行代发 (${batches.length})`" name="batches">
+      <el-tab-pane :label="batchesLoaded ? `付款批次与银行代发 (${batchPage.total})` : '付款批次与银行代发'" name="batches">
         <el-table v-loading="loading" :data="batches" stripe>
           <el-table-column prop="batchNo" label="付款批次号" width="210" />
           <el-table-column label="打款渠道" width="125">
@@ -106,11 +106,22 @@
             </template>
           </el-table-column>
         </el-table>
+        <div v-if="batchPage.total > batchPage.size" class="pager-row">
+          <el-pagination
+            v-model:current-page="batchPage.page"
+            v-model:page-size="batchPage.size"
+            :total="batchPage.total"
+            :page-sizes="[10, 20, 50]"
+            layout="total, sizes, prev, pager, next"
+            @current-change="loadBatches"
+            @size-change="onBatchSizeChange"
+          />
+        </div>
       </el-tab-pane>
 
-      <el-tab-pane label="已流转与归档记录" name="history">
+      <el-tab-pane :label="historyLoaded ? `已流转与归档记录 (${historyPage.total})` : '已流转与归档记录'" name="history">
         <el-table v-loading="loading" :data="history" stripe>
-          <el-table-column prop="claimNo" label="报销单号" width="155" />
+          <el-table-column prop="claimNo" label="报销单号" width="165" />
           <el-table-column label="申请人 / 部门" min-width="140">
             <template #default="{ row }">{{ row.applicantName }} · {{ row.departmentName }}</template>
           </el-table-column>
@@ -134,6 +145,17 @@
             </template>
           </el-table-column>
         </el-table>
+        <div v-if="historyPage.total > historyPage.size" class="pager-row">
+          <el-pagination
+            v-model:current-page="historyPage.page"
+            v-model:page-size="historyPage.size"
+            :total="historyPage.total"
+            :page-sizes="[10, 20, 50]"
+            layout="total, sizes, prev, pager, next"
+            @current-change="loadHistory"
+            @size-change="onHistorySizeChange"
+          />
+        </div>
       </el-tab-pane>
     </el-tabs>
 
@@ -209,7 +231,14 @@ const queue = ref([])
 const payouts = ref([])
 const history = ref([])
 const batches = ref([])
+const queueLoaded = ref(false)
+const payoutsLoaded = ref(false)
+const batchesLoaded = ref(false)
+const historyLoaded = ref(false)
+const batchPage = reactive({ page: 1, size: 10, total: 0 })
+const historyPage = reactive({ page: 1, size: 10, total: 0 })
 const selectedPayouts = ref([])
+let reloadTimer = null
 
 const payDialog = ref(false)
 const payLoading = ref(false)
@@ -233,26 +262,90 @@ function onPayoutSelection(rows) {
   selectedPayouts.value = rows
 }
 
-async function loadAll() {
+async function loadQueue() {
   loading.value = true
   try {
-    const [qRes, pRes, hRes, bRes] = await Promise.all([
-      financeQueue(),
-      financePayouts(),
-      financeHistory(),
-      listPaymentBatches()
-    ])
-    queue.value = qRes.data.data || []
-    payouts.value = pRes.data.data || []
-    history.value = hRes.data.data || []
-    batches.value = bRes.data.data || []
+    const res = await financeQueue()
+    queue.value = res.data.data || []
+    queueLoaded.value = true
   } finally {
     loading.value = false
   }
 }
 
-function loadTab() {
-  loadAll()
+async function loadPayouts() {
+  loading.value = true
+  try {
+    const res = await financePayouts()
+    payouts.value = res.data.data || []
+    payoutsLoaded.value = true
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadBatches() {
+  loading.value = true
+  try {
+    const res = await listPaymentBatches({ page: batchPage.page - 1, size: batchPage.size })
+    const data = res.data.data
+    if (Array.isArray(data)) {
+      batches.value = data
+      batchPage.total = data.length
+    } else {
+      batches.value = data?.items || []
+      batchPage.total = Number(data?.total || 0)
+    }
+    batchesLoaded.value = true
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadHistory() {
+  loading.value = true
+  try {
+    const res = await financeHistory({ page: historyPage.page - 1, size: historyPage.size })
+    const data = res.data.data
+    if (Array.isArray(data)) {
+      history.value = data
+      historyPage.total = data.length
+    } else {
+      history.value = data?.items || []
+      historyPage.total = Number(data?.total || 0)
+    }
+    historyLoaded.value = true
+  } finally {
+    loading.value = false
+  }
+}
+
+function onBatchSizeChange() {
+  batchPage.page = 1
+  loadBatches()
+}
+
+function onHistorySizeChange() {
+  historyPage.page = 1
+  loadHistory()
+}
+
+async function loadActiveTab(targetTab = tab.value) {
+  if (targetTab === 'queue') return loadQueue()
+  if (targetTab === 'payouts') return loadPayouts()
+  if (targetTab === 'batches') return loadBatches()
+  if (targetTab === 'history') return loadHistory()
+}
+
+function loadTab(nextTab) {
+  loadActiveTab(nextTab)
+}
+
+function scheduleActiveReload() {
+  clearTimeout(reloadTimer)
+  reloadTimer = setTimeout(() => {
+    loadActiveTab(tab.value)
+  }, 250)
 }
 
 function openPay(row) {
@@ -276,7 +369,7 @@ async function submitPay() {
     await payClaim(payingClaim.value.id, paymentRef.value)
     ElMessage.success('打款归档成功')
     payDialog.value = false
-    await loadAll()
+    await loadActiveTab()
   } catch (err) {
     ElMessage.error(err.response?.data?.message || '打款失败')
   } finally {
@@ -304,7 +397,7 @@ async function submitBatchPay() {
     }
     batchDialog.value = false
     selectedPayouts.value = []
-    await loadAll()
+    await loadActiveTab()
   } catch (err) {
     ElMessage.error(err.response?.data?.message || '批量付款失败')
   } finally {
@@ -316,7 +409,7 @@ async function doRetryBatch(row) {
   try {
     await retryPaymentBatch(row.id)
     ElMessage.success(`批次 ${row.batchNo} 重试打款成功并已归档`)
-    await loadAll()
+    await loadActiveTab()
   } catch (err) {
     ElMessage.error(err.response?.data?.message || '重试打款失败')
   }
@@ -340,12 +433,13 @@ async function doExportBatch(row) {
 }
 
 onMounted(() => {
-  loadAll()
-  window.addEventListener('hebao:claim-updated', loadAll)
+  loadActiveTab('queue')
+  window.addEventListener('hebao:claim-updated', scheduleActiveReload)
 })
 
 onUnmounted(() => {
-  window.removeEventListener('hebao:claim-updated', loadAll)
+  clearTimeout(reloadTimer)
+  window.removeEventListener('hebao:claim-updated', scheduleActiveReload)
 })
 </script>
 
@@ -364,5 +458,11 @@ onUnmounted(() => {
 .batch-info {
   font-size: 13px;
   color: var(--text-secondary);
+}
+
+.pager-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 14px;
 }
 </style>

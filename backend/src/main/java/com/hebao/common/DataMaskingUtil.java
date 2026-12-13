@@ -35,6 +35,9 @@ public final class DataMaskingUtil {
         if (trimmed.length() <= 6) {
             return "***";
         }
+        if (trimmed.length() <= 10) {
+            return trimmed.substring(0, 2) + "****" + trimmed.substring(trimmed.length() - 2);
+        }
         return trimmed.substring(0, 4) + "****" + trimmed.substring(trimmed.length() - 4);
     }
 

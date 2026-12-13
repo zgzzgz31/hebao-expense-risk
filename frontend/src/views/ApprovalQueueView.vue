@@ -129,13 +129,23 @@ async function load() {
   }
 }
 
+let reloadTimer = null
+
+function scheduleReload() {
+  clearTimeout(reloadTimer)
+  reloadTimer = setTimeout(() => {
+    load()
+  }, 250)
+}
+
 onMounted(() => {
   load()
-  window.addEventListener('hebao:claim-updated', load)
+  window.addEventListener('hebao:claim-updated', scheduleReload)
 })
 
 onUnmounted(() => {
-  window.removeEventListener('hebao:claim-updated', load)
+  clearTimeout(reloadTimer)
+  window.removeEventListener('hebao:claim-updated', scheduleReload)
 })
 </script>
 

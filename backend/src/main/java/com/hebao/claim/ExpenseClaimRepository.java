@@ -1,6 +1,8 @@
 package com.hebao.claim;
 
 import jakarta.persistence.LockModeType;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
 import org.springframework.data.jpa.repository.Lock;
@@ -26,6 +28,8 @@ public interface ExpenseClaimRepository extends JpaRepository<ExpenseClaim, Long
     List<ExpenseClaim> findByStatusOrderBySubmittedAtAsc(String status);
 
     List<ExpenseClaim> findByStatusInOrderBySubmittedAtDesc(Collection<String> statuses);
+
+    Page<ExpenseClaim> findByStatusIn(Collection<String> statuses, Pageable pageable);
 
     List<ExpenseClaim> findByStatusAndCurrentApproverIdOrderBySubmittedAtAsc(String status, Long currentApproverId);
 
@@ -73,6 +77,8 @@ public interface ExpenseClaimRepository extends JpaRepository<ExpenseClaim, Long
 
     List<ExpenseClaim> findByPaymentBatchIdOrderByIdAsc(Long paymentBatchId);
 
+    List<ExpenseClaim> findByPaymentBatchIdInOrderByIdAsc(Collection<Long> paymentBatchIds);
+
     @Query("""
             select claim.status, count(claim), coalesce(sum(claim.claimAmount), 0)
             from ExpenseClaim claim
@@ -97,12 +103,13 @@ public interface ExpenseClaimRepository extends JpaRepository<ExpenseClaim, Long
     List<Object[]> sumApprovedAmountByExpenseType();
 
     @Query(value = """
-            SELECT MAX(c.claim_no)
+            SELECT MAX(CAST(SUBSTRING(c.claim_no, 11) AS UNSIGNED))
             FROM expense_claim c
             WHERE c.claim_no LIKE CONCAT(:prefix, '%')
-              AND CHAR_LENGTH(c.claim_no) = 14
+              AND CHAR_LENGTH(c.claim_no) IN (14, 16)
+              AND SUBSTRING(c.claim_no, 11) REGEXP '^[0-9]+$'
             """, nativeQuery = true)
-    String findMaxClaimNoByPrefix(String prefix);
+    Long findMaxClaimSequenceByPrefix(String prefix);
 
     @Modifying
     @Transactional(propagation = Propagation.REQUIRES_NEW)
@@ -113,8 +120,15 @@ public interface ExpenseClaimRepository extends JpaRepository<ExpenseClaim, Long
             SELECT c.status,
                    COUNT(*) AS cnt,
                    COALESCE(SUM(c.claim_amount), 0) AS sum_amt,
-                   COALESCE(SUM(CASE WHEN c.highest_risk_level = 'MANUAL' OR c.status = 'PENDING_FINANCE' THEN 1 ELSE 0 END), 0) AS manual_cnt,
-                   COALESCE(SUM(CASE WHEN c.risk_score = 0 AND c.status NOT IN ('REJECTED', 'CANCELLED') THEN 1 ELSE 0 END), 0) AS auto_pass_cnt
+                   COALESCE(SUM(CASE WHEN c.highest_risk_level = 'MANUAL'
+                                       OR c.status = 'PENDING_FINANCE'
+                                       OR EXISTS (SELECT 1 FROM operation_log ol WHERE ol.claim_id = c.id AND ol.action = 'TO_FINANCE')
+                                     THEN 1 ELSE 0 END), 0) AS manual_cnt,
+                   COALESCE(SUM(CASE WHEN c.risk_score = 0
+                                       AND c.highest_risk_level IS NULL
+                                       AND c.status IN ('PENDING_MANAGER', 'APPROVED', 'PAID')
+                                       AND NOT EXISTS (SELECT 1 FROM operation_log ol WHERE ol.claim_id = c.id AND ol.action = 'TO_FINANCE')
+                                     THEN 1 ELSE 0 END), 0) AS auto_pass_cnt
             FROM expense_claim c
             JOIN app_user u ON c.user_id = u.id
             WHERE (:deptId IS NULL OR u.department_id = :deptId)

@@ -1,9 +1,7 @@
 package com.hebao.file;
 
-import com.hebao.claim.InvoiceRecordRepository;
 import com.hebao.common.RedisLockService;
 import com.hebao.config.MinioProperties;
-import com.hebao.wallet.InvoiceWalletRepository;
 import io.minio.MinioClient;
 import io.minio.RemoveObjectArgs;
 import org.slf4j.Logger;
@@ -16,29 +14,27 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 
+/**
+ * 定时孤儿文件清理任务：单条 NOT EXISTS SQL 下推过滤电子票夹与历史发票原件引用，消除 1+2N 逐行查询。
+ */
 @Service
 public class OrphanFileCleanup {
 
     private static final Logger log = LoggerFactory.getLogger(OrphanFileCleanup.class);
+    private static final int BATCH_SIZE = 200;
 
     private final UploadedFileRepository uploadedFileRepository;
-    private final InvoiceWalletRepository invoiceWalletRepository;
-    private final InvoiceRecordRepository invoiceRecordRepository;
     private final MinioClient minioClient;
     private final MinioProperties minioProperties;
     private final RedisLockService redisLockService;
 
     public OrphanFileCleanup(
             UploadedFileRepository uploadedFileRepository,
-            InvoiceWalletRepository invoiceWalletRepository,
-            InvoiceRecordRepository invoiceRecordRepository,
             MinioClient minioClient,
             MinioProperties minioProperties,
             RedisLockService redisLockService
     ) {
         this.uploadedFileRepository = uploadedFileRepository;
-        this.invoiceWalletRepository = invoiceWalletRepository;
-        this.invoiceRecordRepository = invoiceRecordRepository;
         this.minioClient = minioClient;
         this.minioProperties = minioProperties;
         this.redisLockService = redisLockService;
@@ -47,23 +43,26 @@ public class OrphanFileCleanup {
     @Scheduled(cron = "0 0 3 * * *")
     public void cleanup() {
         redisLockService.executeWithLock("lock:job:orphan-cleanup", Duration.ofMinutes(10), () -> {
-            List<UploadedFile> stale = uploadedFileRepository.findByClaimIdIsNullAndCreatedAtBefore(
-                    Instant.now().minus(24, ChronoUnit.HOURS));
-            for (UploadedFile file : stale) {
-                // 豁免电子票夹关联原件以及历史已驳回/已撤回单据在 invoice 表仍保留审计引用的原件
-                if (invoiceWalletRepository.existsByUploadedFileId(file.getId())
-                        || invoiceRecordRepository.existsByFileObjectKey(file.getObjectKey())) {
-                    continue;
+            Instant cutoff = Instant.now().minus(24, ChronoUnit.HOURS);
+            for (int round = 0; round < 20; round++) {
+                List<UploadedFile> orphans = uploadedFileRepository.findOrphanCandidates(cutoff, BATCH_SIZE);
+                if (orphans.isEmpty()) {
+                    break;
                 }
-                try {
-                    minioClient.removeObject(RemoveObjectArgs.builder()
-                            .bucket(minioProperties.bucket())
-                            .object(file.getObjectKey())
-                            .build());
-                } catch (Exception exception) {
-                    log.warn("删除对象失败 key={}", file.getObjectKey());
+                for (UploadedFile file : orphans) {
+                    try {
+                        minioClient.removeObject(RemoveObjectArgs.builder()
+                                .bucket(minioProperties.bucket())
+                                .object(file.getObjectKey())
+                                .build());
+                    } catch (Exception exception) {
+                        log.warn("删除对象失败 key={}", file.getObjectKey());
+                    }
+                    uploadedFileRepository.delete(file);
                 }
-                uploadedFileRepository.delete(file);
+                if (orphans.size() < BATCH_SIZE) {
+                    break;
+                }
             }
         });
     }

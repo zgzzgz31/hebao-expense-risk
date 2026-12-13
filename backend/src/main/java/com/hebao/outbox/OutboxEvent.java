@@ -1,5 +1,6 @@
 package com.hebao.outbox;
 
+import com.hebao.common.BusinessException;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
@@ -106,7 +107,12 @@ public class OutboxEvent {
     }
 
     public void resetForManualRetry() {
+        if (SENT.equals(this.status)) {
+            throw new BusinessException(409, "已成功投递的事件不允许重复重投");
+        }
         this.status = PENDING;
+        this.retryCount = 0;
+        this.lastError = null;
         this.nextRetryAt = Instant.now();
     }
 

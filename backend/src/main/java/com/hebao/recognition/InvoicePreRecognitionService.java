@@ -4,6 +4,7 @@ import com.hebao.claim.ExpenseType;
 import com.hebao.claim.ExpenseTypeRepository;
 import com.hebao.claim.InvoiceRecordRepository;
 import com.hebao.common.BusinessException;
+import com.hebao.common.RedisRateLimiter;
 import com.hebao.file.FileStorageService;
 import com.hebao.file.UploadedFile;
 import com.hebao.file.UploadedFileRepository;
@@ -30,6 +31,7 @@ public class InvoicePreRecognitionService {
     private final ExpenseTypeRepository expenseTypeRepository;
     private final InvoiceRecordRepository invoiceRecordRepository;
     private final CurrentUser currentUser;
+    private final RedisRateLimiter rateLimiter;
 
     public InvoicePreRecognitionService(
             FileStorageService fileStorageService,
@@ -38,7 +40,8 @@ public class InvoicePreRecognitionService {
             RecognitionCacheService cacheService,
             ExpenseTypeRepository expenseTypeRepository,
             InvoiceRecordRepository invoiceRecordRepository,
-            CurrentUser currentUser
+            CurrentUser currentUser,
+            RedisRateLimiter rateLimiter
     ) {
         this.fileStorageService = fileStorageService;
         this.uploadedFileRepository = uploadedFileRepository;
@@ -47,9 +50,12 @@ public class InvoicePreRecognitionService {
         this.expenseTypeRepository = expenseTypeRepository;
         this.invoiceRecordRepository = invoiceRecordRepository;
         this.currentUser = currentUser;
+        this.rateLimiter = rateLimiter;
     }
 
     public PreRecognizeView uploadAndRecognize(MultipartFile file) {
+        AppUser user = currentUser.require();
+        rateLimiter.checkLimit("rate:ai:pre-recognize:" + user.getId(), 15, 60);
         FileStorageService.UploadedFileView stored = fileStorageService.store(file);
         UploadedFile uploaded = uploadedFileRepository.findById(stored.id())
                 .orElseThrow(() -> new BusinessException(500, "上传文件读取失败"));
@@ -58,6 +64,7 @@ public class InvoicePreRecognitionService {
 
     public PreRecognizeView recognizeByFileId(Long fileId) {
         AppUser user = currentUser.require();
+        rateLimiter.checkLimit("rate:ai:pre-recognize:" + user.getId(), 15, 60);
         UploadedFile uploaded = uploadedFileRepository.findById(fileId)
                 .filter(f -> f.getUploaderId().equals(user.getId()))
                 .orElseThrow(() -> new BusinessException(404, "文件不存在或无权访问"));

@@ -11,6 +11,7 @@ import com.hebao.claim.SystemSetting;
 import com.hebao.claim.SystemSettingRepository;
 import com.hebao.common.BusinessException;
 import com.hebao.common.ConfigCacheService;
+import com.hebao.common.RedisRateLimiter;
 import com.hebao.common.TraceIdFilter;
 import com.hebao.config.RabbitConfig;
 import com.hebao.notify.SseNotificationHub;
@@ -29,6 +30,8 @@ import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.amqp.core.AmqpAdmin;
 import org.springframework.amqp.rabbit.core.RabbitAdmin;
@@ -57,7 +60,8 @@ import java.util.Set;
 @Service
 public class AdminService {
 
-    private static final Set<String> LOCKED_RULES = Set.of("R001", "R002", "R003");
+    private static final Logger log = LoggerFactory.getLogger(AdminService.class);
+    private static final Set<String> LOCKED_RULES = Set.of("R001", "R002", "R003", "R006");
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
     private final CurrentUser currentUser;
@@ -84,6 +88,7 @@ public class AdminService {
     private final DepartmentBudgetService departmentBudgetService;
     private final DashboardService dashboardService;
     private final SseNotificationHub sseNotificationHub;
+    private final RedisRateLimiter rateLimiter;
 
     public AdminService(
             CurrentUser currentUser,
@@ -109,7 +114,8 @@ public class AdminService {
             JwtService jwtService,
             DepartmentBudgetService departmentBudgetService,
             DashboardService dashboardService,
-            SseNotificationHub sseNotificationHub
+            SseNotificationHub sseNotificationHub,
+            RedisRateLimiter rateLimiter
     ) {
         this.currentUser = currentUser;
         this.appUserRepository = appUserRepository;
@@ -135,6 +141,7 @@ public class AdminService {
         this.departmentBudgetService = departmentBudgetService;
         this.dashboardService = dashboardService;
         this.sseNotificationHub = sseNotificationHub;
+        this.rateLimiter = rateLimiter;
     }
 
     public List<ExpenseView> expenseTypes() {
@@ -383,7 +390,7 @@ public class AdminService {
         RuleSetting rule = ruleSettingRepository.findById(code)
                 .orElseThrow(() -> new BusinessException(404, "规则不存在"));
         if (LOCKED_RULES.contains(code) && Boolean.FALSE.equals(enabled)) {
-            throw new BusinessException(400, "重复报销、抬头和缺票不能关闭");
+            throw new BusinessException(400, "重复报销、购方抬头、缺票与票面要素完整性规则不能关闭");
         }
         Map<String, Object> before = ruleSnapshot(rule);
         rule.update(manualRatio, serialDays, frequentDays, frequentCount, largeAmount, maxInvoiceAgeDays, enabled);
@@ -478,12 +485,14 @@ public class AdminService {
     }
 
     public AiAssistantService.GeneratedSpelRule aiGenerateCustomRule(String prompt) {
-        requireAdmin();
+        AppUser admin = requireAdmin();
+        rateLimiter.checkLimit("rate:ai:rule-gen:" + admin.getId(), 10, 60);
         return aiAssistantService.generateSpelRule(prompt);
     }
 
     public AiAssistantService.MonthlyReportView aiMonthlyReport() {
-        requireAdmin();
+        AppUser admin = requireAdmin();
+        rateLimiter.checkLimit("rate:ai:report:" + admin.getId(), 5, 60);
         return aiAssistantService.generateMonthlyReport(stats());
     }
 
@@ -800,11 +809,20 @@ public class AdminService {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    systemAuditLogRepository.save(doc);
+                    saveAuditQuietly(doc);
                 }
             });
         } else {
+            saveAuditQuietly(doc);
+        }
+    }
+
+    private void saveAuditQuietly(SystemAuditLogDocument doc) {
+        try {
             systemAuditLogRepository.save(doc);
+        } catch (Exception exception) {
+            log.warn("写入 MongoDB 系统审计日志失败 action={} target={}: {}",
+                    doc.getAction(), doc.getTargetKey(), exception.getMessage());
         }
     }
 
