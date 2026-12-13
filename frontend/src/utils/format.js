@@ -34,6 +34,7 @@ export const ACTION_META = {
   FINANCE_PAY: '财务打款归档',
   FINANCE_BATCH_PAY: '财务批量打款归档',
   CANCEL: '申请人撤回',
+  DLQ_REPLAY: '死信队列重放重新识票',
   RECOGNITION_TIMEOUT: '识票超时转财务处理',
   RECOGNITION_FAILED: '识票服务异常转财务处理',
   PROCESS_FAILED: '系统处理异常转财务'

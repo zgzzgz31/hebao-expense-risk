@@ -5,6 +5,7 @@ import com.hebao.admin.DepartmentRepository;
 import com.hebao.common.ApiResponse;
 import com.hebao.common.BusinessException;
 import com.hebao.notify.NotificationRepository;
+import com.hebao.notify.SseNotificationHub;
 import com.hebao.user.AppUser;
 import com.hebao.user.AppUserRepository;
 import com.hebao.user.CurrentUser;
@@ -44,6 +45,7 @@ public class AuthController {
     private final CurrentUser currentUser;
     private final PasswordEncoder passwordEncoder;
     private final StringRedisTemplate redis;
+    private final SseNotificationHub sseNotificationHub;
 
     public AuthController(
             AuthenticationManager authenticationManager,
@@ -53,7 +55,8 @@ public class AuthController {
             JwtService jwtService,
             CurrentUser currentUser,
             PasswordEncoder passwordEncoder,
-            StringRedisTemplate redis
+            StringRedisTemplate redis,
+            SseNotificationHub sseNotificationHub
     ) {
         this.authenticationManager = authenticationManager;
         this.appUserRepository = appUserRepository;
@@ -63,6 +66,7 @@ public class AuthController {
         this.currentUser = currentUser;
         this.passwordEncoder = passwordEncoder;
         this.redis = redis;
+        this.sseNotificationHub = sseNotificationHub;
     }
 
     @PostMapping("/login")
@@ -161,6 +165,7 @@ public class AuthController {
         user.incrementTokenVersion();
         appUserRepository.save(user);
         jwtService.syncUserAuthState(user);
+        sseNotificationHub.disconnectUser(user.getId());
         return ApiResponse.ok(null);
     }
 

@@ -4,6 +4,7 @@ import com.hebao.admin.ApprovalFlowService;
 import com.hebao.admin.DemoDataSeederService;
 import com.hebao.admin.DepartmentBudgetService;
 import com.hebao.claim.ClaimItem;
+import com.hebao.claim.ClaimMessage;
 import com.hebao.claim.ClaimNumberService;
 import com.hebao.claim.ExpenseClaim;
 import com.hebao.claim.ExpenseClaimRepository;
@@ -15,23 +16,28 @@ import com.hebao.common.BusinessException;
 import com.hebao.common.DataMaskingUtil;
 import com.hebao.common.RedisRateLimiter;
 import com.hebao.config.MinioProperties;
+import com.hebao.config.RabbitConfig;
 import com.hebao.file.ArchiveVoucherService;
 import com.hebao.file.OrphanFileCleanup;
 import com.hebao.file.UploadedFile;
 import com.hebao.file.UploadedFileRepository;
+import com.hebao.notify.SseNotificationHub;
 import com.hebao.recognition.RecognitionService;
 import com.hebao.risk.DynamicSpelRuleEvaluator;
 import com.hebao.risk.RiskEngine;
 import com.hebao.risk.RiskLevel;
 import com.hebao.user.AppUser;
 import com.hebao.user.AppUserRepository;
-import com.hebao.user.Role;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.text.PDFTextStripper;
+import org.junit.jupiter.api.Test;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import io.minio.BucketExistsArgs;
 import io.minio.MakeBucketArgs;
 import io.minio.MinioClient;
 import io.minio.PutObjectArgs;
 import io.minio.StatObjectArgs;
-import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -51,6 +57,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.hamcrest.Matchers.containsString;
@@ -122,6 +129,15 @@ class EnterpriseV5HardeningIntegrationTest {
 
     @Autowired
     private AppUserRepository userRepository;
+
+    @Autowired
+    private RecognitionService recognitionService;
+
+    @Autowired
+    private RabbitTemplate rabbitTemplate;
+
+    @Autowired
+    private SseNotificationHub sseNotificationHub;
 
     @Test
     void zsetSlidingWindowRateLimiterPreventsBoundaryBurstAndSlidesCleanly() {
@@ -302,7 +318,10 @@ class EnterpriseV5HardeningIntegrationTest {
                 new BigDecimal("500.00"), "餐饮", "加班餐", 1, new BigDecimal("500.00"), "商户", 0
         );
         assertThrows(BusinessException.class, () -> spelEvaluator.dryRun("#reason.repeat(1000000).length() > 0", sample));
+        assertThrows(BusinessException.class, () -> spelEvaluator.dryRun("#reason.repeat (50).length() > 0", sample));
         assertThrows(BusinessException.class, () -> spelEvaluator.dryRun("#reason.matches('(a+)+b')", sample));
+        assertThrows(BusinessException.class, () -> spelEvaluator.dryRun("#reason.matches ('(a+)+b')", sample));
+        assertThrows(BusinessException.class, () -> spelEvaluator.dryRun("T (java.lang.Runtime).getRuntime() != null", sample));
     }
 
     @Test
@@ -419,14 +438,51 @@ class EnterpriseV5HardeningIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.paymentRef").value("CCB-20261201-001"));
 
-        mockMvc.perform(get("/api/claims/" + paidDemo.getId() + "/audit-snapshots").header("Authorization", "Bearer " + empToken))
+        String snapJson1 = mockMvc.perform(get("/api/claims/" + paidDemo.getId() + "/audit-snapshots").header("Authorization", "Bearer " + empToken))
                 .andExpect(status().isOk())
-                .andExpect(content().string(not(containsString("91310000MOCK00001X"))));
+                .andExpect(jsonPath("$.data[0].id").isNotEmpty())
+                .andExpect(content().string(not(containsString("91310000MOCK00001X"))))
+                .andReturn().getResponse().getContentAsString();
+        Thread.sleep(25L);
+        String snapJson2 = mockMvc.perform(get("/api/claims/" + paidDemo.getId() + "/audit-snapshots").header("Authorization", "Bearer " + empToken))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertEquals(extractStr(snapJson1, "createdAt"), extractStr(snapJson2, "createdAt"),
+                "脱敏返回审计快照时严禁篡改历史 createdAt 时间戳");
+
+        // P1-4: 员工下载电子归档凭证 PDF 时银行流水号已脱敏，财务下载则为完整归档流水号
+        byte[] empVoucherBytes = mockMvc.perform(get("/api/claims/" + paidDemo.getId() + "/voucher")
+                        .header("Authorization", "Bearer " + empToken))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        try (PDDocument empPdf = Loader.loadPDF(empVoucherBytes)) {
+            String empPdfText = new PDFTextStripper().getText(empPdf);
+            assertTrue(empPdfText.contains(DataMaskingUtil.maskBankRef("CCB-20261201-001")));
+            assertFalse(empPdfText.contains("CCB-20261201-001"));
+        }
+        byte[] finVoucherBytes = mockMvc.perform(get("/api/claims/" + paidDemo.getId() + "/voucher")
+                        .header("Authorization", "Bearer " + finToken))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        try (PDDocument finPdf = Loader.loadPDF(finVoucherBytes)) {
+            String finPdfText = new PDFTextStripper().getText(finPdf);
+            assertTrue(finPdfText.contains("CCB-20261201-001"));
+        }
+
+        // P1-4: 财务在「财务审核台-已流转与归档记录」与「报销中心」均可正常点开 PENDING_MANAGER 及 REJECTED 单据详情（不再报 403）
+        ExpenseClaim pendingMgrDemo = claimRepository.findByClaimNo("BXDEMO008").orElseThrow();
+        ExpenseClaim rejectedDemo = claimRepository.findByClaimNo("BXDEMO017").orElseThrow();
+        mockMvc.perform(get("/api/claims/" + pendingMgrDemo.getId()).header("Authorization", "Bearer " + finToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.claimNo").value("BXDEMO008"));
+        mockMvc.perform(get("/api/claims/" + rejectedDemo.getId()).header("Authorization", "Bearer " + finToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.claimNo").value("BXDEMO017"));
 
         // P1-4: 财务在报销中心分页列表可见全公司业务单据
         mockMvc.perform(get("/api/claims/page?page=0&size=20").header("Authorization", "Bearer " + finToken))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.total", greaterThan(5)));
+                .andExpect(jsonPath("$.data.total", greaterThan(10)));
 
         // P1-4: 基层主管（研发部 manager）在驾驶舱仅能看到本部门预算（1个部门），管理员看到全部门（>=6个部门）
         mockMvc.perform(get("/api/stats/dashboard").header("Authorization", "Bearer " + mgrToken))
@@ -528,6 +584,111 @@ class EnterpriseV5HardeningIntegrationTest {
                                 """.formatted(dupInv.getId(), uniqueInvNo, LocalDate.now(ZoneId.of("Asia/Shanghai")))))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.message", containsString("重复报销")));
+    }
+
+    @Test
+    void employeeCanWithdrawStageOnePendingManagerClaimAndDlqReplaySelfHealsFailedClaim() throws Exception {
+        AppUser emp = userRepository.findByUsername("employee").orElseThrow();
+        AppUser mgr = userRepository.findByUsername("manager").orElseThrow();
+        AppUser dir = userRepository.findByUsername("director").orElseThrow();
+        String empToken = loginToken("employee", "Test123456", "10.10.4.1");
+        String adminToken = loginToken("admin", "Test123456", "10.10.4.2");
+
+        // 1. 一级主管未审前（PENDING_MANAGER, approvalStage=1）申请人主动撤回必须成功并释放冻结预算（修复原 ClaimStatus 409 Bug）
+        ExpenseClaim stage1Claim = ExpenseClaim.create(
+                "BXCANC" + UUID.randomUUID().toString().substring(0, 6).toUpperCase(),
+                emp.getId(), 2L, "一级主管未审前主动撤回状态机流转验证", new BigDecimal("88.00")
+        );
+        departmentBudgetService.freezeForClaim(stage1Claim, emp.getDepartmentId());
+        stage1Claim.moveTo(ExpenseClaim.PENDING_MANAGER, null);
+        stage1Claim.assignApprover(mgr.getId(), 1);
+        stage1Claim = claimRepository.save(stage1Claim);
+
+        mockMvc.perform(post("/api/claims/" + stage1Claim.getId() + "/cancel")
+                        .header("Authorization", "Bearer " + empToken))
+                .andExpect(status().isOk());
+        ExpenseClaim afterCancel = claimRepository.findById(stage1Claim.getId()).orElseThrow();
+        assertEquals(ExpenseClaim.CANCELLED, afterCancel.getStatus());
+        assertEquals(ExpenseClaim.BUDGET_RELEASED, afterCancel.getBudgetState());
+
+        // 二级总监复核阶段（approvalStage=2）禁止申请人撤回
+        ExpenseClaim stage2Claim = ExpenseClaim.create(
+                "BXCAN2" + UUID.randomUUID().toString().substring(0, 6).toUpperCase(),
+                emp.getId(), 2L, "二级总监复核阶段禁止申请人撤回验证", new BigDecimal("88.00")
+        );
+        stage2Claim.moveTo(ExpenseClaim.PENDING_MANAGER, null);
+        stage2Claim.assignApprover(dir.getId(), 2);
+        stage2Claim = claimRepository.save(stage2Claim);
+        mockMvc.perform(post("/api/claims/" + stage2Claim.getId() + "/cancel")
+                        .header("Authorization", "Bearer " + empToken))
+                .andExpect(status().isBadRequest());
+
+        // 2. DLQ 死信重放自愈验证：识票重试耗尽转 PENDING_FINANCE 后，管理员一键重放死信队列能自动重置并完成识票落库
+        String objKey = "invoices/test-dlq-" + UUID.randomUUID() + ".png";
+        byte[] png = DemoDataSeederService.renderDemoInvoicePng(
+                "BXDLQ01", "031002400111", "26318800" + String.valueOf(System.nanoTime()).substring(7, 11),
+                LocalDate.now(ZoneId.of("Asia/Shanghai")), "星澜科技", "91310000MOCK00001X",
+                "测试餐饮商户", "91310000MOCK00077X", "死信队列原路由重放自愈测试",
+                new BigDecimal("83.02"), new BigDecimal("4.98"), new BigDecimal("88.00")
+        );
+        if (!minioClient.bucketExists(BucketExistsArgs.builder().bucket(minioProperties.bucket()).build())) {
+            minioClient.makeBucket(MakeBucketArgs.builder().bucket(minioProperties.bucket()).build());
+        }
+        minioClient.putObject(PutObjectArgs.builder()
+                .bucket(minioProperties.bucket())
+                .object(objKey)
+                .stream(new ByteArrayInputStream(png), png.length, -1)
+                .contentType("image/png")
+                .build());
+
+        ExpenseClaim dlqClaim = claimRepository.save(ExpenseClaim.create(
+                "BXDLQ" + UUID.randomUUID().toString().substring(0, 7).toUpperCase(),
+                emp.getId(), 2L, "死信队列原路由重放自愈验证单据", new BigDecimal("88.00")
+        ));
+        InvoiceRecord dlqInv = invoiceRepository.save(InvoiceRecord.fromFile(
+                dlqClaim.getId(), objKey, UUID.randomUUID().toString().replace("-", "") + "d".repeat(32), "image/png", "dlq.png"
+        ));
+
+        ClaimMessage deadMsg = ClaimMessage.of(dlqClaim.getId(), "RECOGNIZE");
+        recognitionService.onDlqExhausted(deadMsg, new RuntimeException("模拟 VLM 429 限流耗尽"));
+        assertEquals(ExpenseClaim.PENDING_FINANCE, claimRepository.findById(dlqClaim.getId()).orElseThrow().getStatus());
+        assertNull(invoiceRepository.findById(dlqInv.getId()).orElseThrow().getRecognizedTotal());
+
+        rabbitTemplate.convertAndSend(RabbitConfig.DLX_EXCHANGE, "recognize.dlq", deadMsg, m -> {
+            m.getMessageProperties().setHeader("x-original-routingKey", "recognize");
+            m.getMessageProperties().setHeader("x-exception-message", "429 Too Many Requests");
+            return m;
+        });
+
+        mockMvc.perform(post("/api/admin/mq/dlq/replay-all")
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replayed", greaterThan(0)));
+
+        long deadline = System.currentTimeMillis() + 5_000L;
+        InvoiceRecord healedInv = null;
+        while (System.currentTimeMillis() < deadline) {
+            healedInv = invoiceRepository.findById(dlqInv.getId()).orElseThrow();
+            if (healedInv.getRecognizedTotal() != null) {
+                break;
+            }
+            Thread.sleep(100L);
+        }
+        assertNotNull(healedInv);
+        assertNotNull(healedInv.getRecognizedTotal(), "死信重放后应自动重新执行识票并填充票面金额");
+
+        // 3. Redis Pub/Sub 跨实例 SSE UTF-8 反序列化与账号吊销即时断连闭环验证（防止默认 JdkSerializationRedisSerializer 导致消息静默丢失）
+        Long testSseUid = 999_888L;
+        sseNotificationHub.connect(testSseUid);
+        Map<?, ?> emittersMap = (Map<?, ?>) ReflectionTestUtils.getField(sseNotificationHub, "emitters");
+        assertNotNull(emittersMap);
+        assertTrue(emittersMap.containsKey(testSseUid));
+        sseNotificationHub.disconnectUser(testSseUid);
+        long sseDeadline = System.currentTimeMillis() + 3_000L;
+        while (System.currentTimeMillis() < sseDeadline && emittersMap.containsKey(testSseUid)) {
+            Thread.sleep(50L);
+        }
+        assertFalse(emittersMap.containsKey(testSseUid), "通过 Redis Pub/Sub 广播吊销指令后必须成功反序列化并移除活跃 SseEmitter");
     }
 
     private String loginToken(String username, String password, String ip) throws Exception {

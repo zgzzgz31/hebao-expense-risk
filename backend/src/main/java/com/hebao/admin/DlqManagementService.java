@@ -3,10 +3,13 @@ package com.hebao.admin;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hebao.claim.ClaimMessage;
 import com.hebao.config.RabbitConfig;
+import com.hebao.recognition.RecognitionService;
 import com.rabbitmq.client.GetResponse;
 import org.springframework.amqp.core.AmqpAdmin;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
@@ -33,6 +36,7 @@ public class DlqManagementService {
     private final AmqpAdmin amqpAdmin;
     private final ObjectMapper objectMapper;
     private final StringRedisTemplate redis;
+    private final ObjectProvider<RecognitionService> recognitionServiceProvider;
 
     public DlqManagementService(
             RabbitTemplate rabbitTemplate,
@@ -40,10 +44,22 @@ public class DlqManagementService {
             ObjectMapper objectMapper,
             StringRedisTemplate redis
     ) {
+        this(rabbitTemplate, amqpAdmin, objectMapper, redis, null);
+    }
+
+    @Autowired
+    public DlqManagementService(
+            RabbitTemplate rabbitTemplate,
+            AmqpAdmin amqpAdmin,
+            ObjectMapper objectMapper,
+            StringRedisTemplate redis,
+            ObjectProvider<RecognitionService> recognitionServiceProvider
+    ) {
         this.rabbitTemplate = rabbitTemplate;
         this.amqpAdmin = amqpAdmin;
         this.objectMapper = objectMapper;
         this.redis = redis;
+        this.recognitionServiceProvider = recognitionServiceProvider;
     }
 
     public List<DlqMessageView> peekDlq(int limit) {
@@ -96,6 +112,12 @@ public class DlqManagementService {
                 ClaimMessage msg = objectMapper.readValue(payload, ClaimMessage.class);
                 if (msg.messageId() != null && !msg.messageId().isBlank()) {
                     redis.delete("mq:consumed:" + msg.messageId());
+                }
+                if ("recognize".equals(targetRoutingKey) && msg.claimId() != null && recognitionServiceProvider != null) {
+                    RecognitionService recognitionService = recognitionServiceProvider.getIfAvailable();
+                    if (recognitionService != null) {
+                        recognitionService.prepareForDlqReplay(msg.claimId());
+                    }
                 }
                 rabbitTemplate.convertAndSend(
                         RabbitConfig.EXCHANGE,

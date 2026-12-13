@@ -60,13 +60,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install CJK fonts & start MinIO
+      - name: Install TrueType CJK fonts & start MinIO
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei curl
           docker run -d --name ci-minio -p 9000:9000 \
             -e MINIO_ROOT_USER=hebao \
             -e MINIO_ROOT_PASSWORD=hebao-secret \
             minio/minio:RELEASE.2024-12-18T13-15-44Z server /data
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9000/minio/health/live >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4

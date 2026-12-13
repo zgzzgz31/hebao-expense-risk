@@ -18,6 +18,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 基于 Spring SpEL 只读安全沙箱（SimpleEvaluationContext）+ AST 本地编译缓存的动态风控规则求值器。
@@ -33,6 +35,12 @@ public class DynamicSpelRuleEvaluator {
             "system.", "thread", "classloader", "forname",
             "repeat(", "replaceall(", "replacefirst(", "matches(", "split(",
             "format(", "formatted(", "indent(", "transform(", "getbytes(", "chars(", "codepoints("
+    );
+    private static final Pattern FORBIDDEN_CALL_PATTERN = Pattern.compile(
+            "(?i)\\b(getclass|forname|repeat|replaceall|replacefirst|matches|split|format|formatted|indent|transform|getbytes|chars|codepoints)\\s*\\("
+    );
+    private static final Pattern FORBIDDEN_SYNTAX_PATTERN = Pattern.compile(
+            "(?i)(?:\\bt\\s*\\(|\\bnew\\s+|\\bclass\\s*\\.|\\bruntime\\b|\\bprocessbuilder\\b|\\bsystem\\s*\\.|\\bthread\\b|\\bclassloader\\b)"
     );
 
     private final CustomRiskRuleRepository customRiskRuleRepository;
@@ -97,10 +105,20 @@ public class DynamicSpelRuleEvaluator {
             throw new IllegalArgumentException("表达式长度不能超过 " + MAX_EXPRESSION_LENGTH + " 个字符");
         }
         String lower = trimmed.toLowerCase(Locale.ROOT);
+        String compact = lower.replaceAll("\\s+", "");
         for (String token : FORBIDDEN_TOKENS) {
-            if (lower.contains(token)) {
+            String compactToken = token.replaceAll("\\s+", "");
+            if (lower.contains(token) || (!"new".equals(compactToken) && compact.contains(compactToken))) {
                 throw new IllegalArgumentException("安全沙箱禁止调用高危类型或字符串放大方法: " + token);
             }
+        }
+        Matcher callMatcher = FORBIDDEN_CALL_PATTERN.matcher(trimmed);
+        if (callMatcher.find()) {
+            throw new IllegalArgumentException("安全沙箱禁止调用高危类型或字符串放大方法: " + callMatcher.group(1));
+        }
+        Matcher syntaxMatcher = FORBIDDEN_SYNTAX_PATTERN.matcher(trimmed);
+        if (syntaxMatcher.find()) {
+            throw new IllegalArgumentException("安全沙箱禁止访问受限语法或系统类型: " + syntaxMatcher.group().trim());
         }
         Expression expr = compileOrGet(trimmed);
         EvaluationContext context = SimpleEvaluationContext.forReadOnlyDataBinding()

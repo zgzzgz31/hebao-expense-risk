@@ -32,30 +32,27 @@ class PdfDigitalInvoiceParserTest {
 
         try (PDDocument probe = new PDDocument();
              ArchiveVoucherService.FontBundle fonts = ArchiveVoucherService.loadCjkFont(probe)) {
-            if (fonts.cjkSupported()) {
-                Optional<InvoiceExtraction> parsed = parser.tryParse(pdfBytes);
-                assertTrue(parsed.isPresent());
-                InvoiceExtraction ext = parsed.get();
-                assertEquals("26312000000012345678", ext.invoiceNumber());
-                assertEquals(LocalDate.of(2026, 12, 10), ext.invoiceDate());
-                assertEquals("星澜科技", ext.buyerName());
-                assertEquals("91310000MOCK00001X", ext.buyerTaxNo());
-                assertEquals("示例科技有限公司", ext.sellerName());
-                assertEquals("91310000MOCK00002X", ext.sellerTaxNo());
-                assertEquals(new BigDecimal("100.00"), ext.amount());
-                assertEquals(new BigDecimal("6.00"), ext.tax());
-                assertEquals(new BigDecimal("106.00"), ext.total());
-            }
+            assertTrue(fonts.cjkSupported(), "测试与 CI 环境必须提供 PDFBox 可嵌入的 TrueType 中文字体");
         }
+        Optional<InvoiceExtraction> parsed = parser.tryParse(pdfBytes);
+        assertTrue(parsed.isPresent());
+        InvoiceExtraction ext = parsed.get();
+        assertEquals("26312000000012345678", ext.invoiceNumber());
+        assertEquals(LocalDate.of(2026, 12, 10), ext.invoiceDate());
+        assertEquals("星澜科技", ext.buyerName());
+        assertEquals("91310000MOCK00001X", ext.buyerTaxNo());
+        assertEquals("示例科技有限公司", ext.sellerName());
+        assertEquals("91310000MOCK00002X", ext.sellerTaxNo());
+        assertEquals(new BigDecimal("100.00"), ext.amount());
+        assertEquals(new BigDecimal("6.00"), ext.tax());
+        assertEquals(new BigDecimal("106.00"), ext.total());
     }
 
     @Test
     void parsesStandardDualColumnDigitalInvoiceAndPersonalBuyerAndDetectsIncrementalTamper() throws Exception {
         try (PDDocument probe = new PDDocument();
              ArchiveVoucherService.FontBundle probeFont = ArchiveVoucherService.loadCjkFont(probe)) {
-            if (!probeFont.cjkSupported()) {
-                return;
-            }
+            assertTrue(probeFont.cjkSupported(), "测试与 CI 环境必须提供 PDFBox 可嵌入的 TrueType 中文字体");
         }
 
         // 1. 国家税务总局标准左右双栏数电票（购买方在左半区、销售方在右半区且处于同一 Y 坐标）

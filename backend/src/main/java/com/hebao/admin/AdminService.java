@@ -13,6 +13,7 @@ import com.hebao.common.BusinessException;
 import com.hebao.common.ConfigCacheService;
 import com.hebao.common.TraceIdFilter;
 import com.hebao.config.RabbitConfig;
+import com.hebao.notify.SseNotificationHub;
 import com.hebao.outbox.OutboxEvent;
 import com.hebao.outbox.OutboxRelayService;
 import com.hebao.risk.AiAssistantService;
@@ -82,6 +83,7 @@ public class AdminService {
     private final JwtService jwtService;
     private final DepartmentBudgetService departmentBudgetService;
     private final DashboardService dashboardService;
+    private final SseNotificationHub sseNotificationHub;
 
     public AdminService(
             CurrentUser currentUser,
@@ -106,7 +108,8 @@ public class AdminService {
             DemoDataSeederService demoDataSeederService,
             JwtService jwtService,
             DepartmentBudgetService departmentBudgetService,
-            DashboardService dashboardService
+            DashboardService dashboardService,
+            SseNotificationHub sseNotificationHub
     ) {
         this.currentUser = currentUser;
         this.appUserRepository = appUserRepository;
@@ -131,6 +134,7 @@ public class AdminService {
         this.jwtService = jwtService;
         this.departmentBudgetService = departmentBudgetService;
         this.dashboardService = dashboardService;
+        this.sseNotificationHub = sseNotificationHub;
     }
 
     public List<ExpenseView> expenseTypes() {
@@ -243,6 +247,9 @@ public class AdminService {
         target.incrementTokenVersion();
         appUserRepository.save(target);
         jwtService.syncUserAuthState(target);
+        if (!enabled) {
+            sseNotificationHub.disconnectUser(target.getId());
+        }
         recordAudit(
                 admin,
                 "USER",
@@ -263,6 +270,7 @@ public class AdminService {
         target.incrementTokenVersion();
         appUserRepository.save(target);
         jwtService.syncUserAuthState(target);
+        sseNotificationHub.disconnectUser(target.getId());
         recordAudit(
                 admin,
                 "USER",

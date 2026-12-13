@@ -7,7 +7,7 @@ RUN mvn -B -DskipTests package
 
 FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
-RUN apk add --no-cache fontconfig ttf-dejavu font-noto-cjk
+RUN apk add --no-cache fontconfig ttf-dejavu font-wqy-zenhei
 COPY --from=builder /app/target/*.jar app.jar
 EXPOSE 8080
 ENTRYPOINT ["java", "-XX:+UseZGC", "-XX:+ZGenerational", "-jar", "app.jar"]

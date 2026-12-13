@@ -72,6 +72,23 @@ public class InvoiceRecognitionDocument {
         return document;
     }
 
+    public InvoiceRecognitionDocument maskedCopy(InvoiceExtraction maskedExtracted, String maskedErrorMessage) {
+        InvoiceRecognitionDocument copy = new InvoiceRecognitionDocument();
+        copy.id = this.id;
+        copy.invoiceId = this.invoiceId;
+        copy.claimId = this.claimId;
+        copy.modelName = this.modelName;
+        copy.extractorMode = this.extractorMode;
+        copy.traceId = this.traceId;
+        copy.durationMs = this.durationMs;
+        copy.success = this.success;
+        copy.errorMessage = maskedErrorMessage;
+        copy.rawResponse = maskedExtracted == null ? null : maskedExtracted.rawResponse();
+        copy.extracted = maskedExtracted;
+        copy.createdAt = this.createdAt;
+        return copy;
+    }
+
     public String getId() {
         return id;
     }

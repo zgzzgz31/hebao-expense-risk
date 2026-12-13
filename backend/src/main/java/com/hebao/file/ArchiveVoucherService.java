@@ -14,6 +14,7 @@ import com.hebao.claim.OperationLogRepository;
 import com.hebao.claim.RiskHitRecord;
 import com.hebao.claim.RiskHitRepository;
 import com.hebao.common.BusinessException;
+import com.hebao.common.DataMaskingUtil;
 import com.hebao.config.MinioProperties;
 import com.hebao.user.AppUser;
 import com.hebao.user.AppUserRepository;
@@ -41,11 +42,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.stream.Stream;
 
 /**
  * 使用 PDFBox 3 生成结构化报销电子归档凭证 PDF 并存入 MinIO（内置 CJK 字体内存缓存与非 BMP/控制字符安全过滤）。
@@ -63,12 +67,18 @@ public class ArchiveVoucherService {
             "C:\\Windows\\Fonts\\simsun.ttc",
             "C:\\Windows\\Fonts\\simkai.ttf",
             "C:\\Windows\\Fonts\\simfang.ttf",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/arphic/uming.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
             "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
-            "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
             "/System/Library/Fonts/PingFang.ttc"
     );
 
@@ -112,6 +122,10 @@ public class ArchiveVoucherService {
     }
 
     public byte[] generatePdfBytes(ExpenseClaim claim) {
+        return generatePdfBytes(claim, false);
+    }
+
+    public byte[] generatePdfBytes(ExpenseClaim claim, boolean maskSensitive) {
         AppUser applicant = appUserRepository.findById(claim.getUserId()).orElse(null);
         String applicantName = applicant == null ? "" : applicant.getDisplayName();
         String deptName = applicant == null ? "" : departmentRepository.findById(applicant.getDepartmentId()).map(Department::getName).orElse("");
@@ -138,7 +152,10 @@ public class ArchiveVoucherService {
                         + safe(typeNames.getOrDefault(claim.getExpenseTypeId(), "")) + "    申报总额: CNY " + claim.getClaimAmount());
                 y = writeLine(cs, fonts, 10, 48, y, "报销事由: " + safe(claim.getReason()));
                 if (claim.getPaymentRef() != null) {
-                    y = writeLine(cs, fonts, 10, 48, y, "打款凭证号: " + safe(claim.getPaymentRef()) + "    打款时间: "
+                    String refToPrint = maskSensitive
+                            ? DataMaskingUtil.maskBankRef(claim.getPaymentRef())
+                            : claim.getPaymentRef();
+                    y = writeLine(cs, fonts, 10, 48, y, "打款凭证号: " + safe(refToPrint) + "    打款时间: "
                             + (claim.getPaidAt() == null ? "-" : TIME_FMT.format(claim.getPaidAt())));
                 }
                 if (claim.getSemanticSummary() != null) {
@@ -174,7 +191,10 @@ public class ArchiveVoucherService {
                 } else {
                     for (int i = 0; i < hits.size() && y > 100; i++) {
                         RiskHitRecord hit = hits.get(i);
-                        y = writeLine(cs, fonts, 9, 56, y, "- [" + safe(hit.getRuleCode()) + "/" + hit.getLevel() + "] " + safe(hit.getMessage()));
+                        String hitMsg = maskSensitive
+                                ? DataMaskingUtil.maskEmbeddedTaxNos(hit.getMessage())
+                                : hit.getMessage();
+                        y = writeLine(cs, fonts, 9, 56, y, "- [" + safe(hit.getRuleCode()) + "/" + hit.getLevel() + "] " + safe(hitMsg));
                     }
                 }
 
@@ -186,8 +206,11 @@ public class ArchiveVoucherService {
                     }
                     String operator = opLog.getOperatorId() == null ? "系统"
                             : appUserRepository.findById(opLog.getOperatorId()).map(AppUser::getDisplayName).orElse("系统");
+                    String opDetail = maskSensitive
+                            ? maskVoucherOpDetail(opLog.getAction(), opLog.getDetail())
+                            : opLog.getDetail();
                     y = writeLine(cs, fonts, 9, 56, y, TIME_FMT.format(opLog.getCreatedAt()) + "  " + safe(operator)
-                            + "  [" + safe(opLog.getAction()) + "]  " + safe(opLog.getDetail()));
+                            + "  [" + safe(opLog.getAction()) + "]  " + safe(opDetail));
                 }
             }
             doc.save(out);
@@ -198,8 +221,14 @@ public class ArchiveVoucherService {
     }
 
     public String generateAndStore(ExpenseClaim claim) {
-        byte[] pdf = generatePdfBytes(claim);
-        String objectKey = "vouchers/" + claim.getClaimNo() + ".pdf";
+        return generateAndStore(claim, false);
+    }
+
+    public String generateAndStore(ExpenseClaim claim, boolean maskSensitive) {
+        byte[] pdf = generatePdfBytes(claim, maskSensitive);
+        String objectKey = maskSensitive
+                ? "vouchers/" + claim.getClaimNo() + "-masked.pdf"
+                : "vouchers/" + claim.getClaimNo() + ".pdf";
         try {
             boolean exists = minioClient.bucketExists(BucketExistsArgs.builder().bucket(minioProperties.bucket()).build());
             if (!exists) {
@@ -211,7 +240,9 @@ public class ArchiveVoucherService {
                     .stream(new ByteArrayInputStream(pdf), pdf.length, -1)
                     .contentType("application/pdf")
                     .build());
-            claim.setVoucherObjectKey(objectKey);
+            if (!maskSensitive) {
+                claim.setVoucherObjectKey(objectKey);
+            }
             return objectKey;
         } catch (Exception exception) {
             throw new BusinessException(500, "保存电子归档凭证至 MinIO 失败");
@@ -239,6 +270,21 @@ public class ArchiveVoucherService {
     }
 
     public InputStream openVoucherStream(ExpenseClaim claim) {
+        return openVoucherStream(claim, false);
+    }
+
+    public InputStream openVoucherStream(ExpenseClaim claim, boolean maskSensitive) {
+        if (maskSensitive) {
+            String maskedKey = generateAndStore(claim, true);
+            try {
+                return minioClient.getObject(GetObjectArgs.builder()
+                        .bucket(minioProperties.bucket())
+                        .object(maskedKey)
+                        .build());
+            } catch (Exception exception) {
+                throw new BusinessException(500, "读取电子归档凭证失败");
+            }
+        }
         String key = claim.getVoucherObjectKey();
         if (key == null || key.isBlank()) {
             key = generateAndStore(claim);
@@ -266,6 +312,20 @@ public class ArchiveVoucherService {
                 throw new BusinessException(500, "读取电子归档凭证失败");
             }
         }
+    }
+
+    private static String maskVoucherOpDetail(String action, String detail) {
+        if (detail == null || detail.isBlank()) {
+            return detail;
+        }
+        String masked = DataMaskingUtil.maskEmbeddedTaxNos(detail);
+        if ("FINANCE_PAY".equals(action) || "FINANCE_BATCH_PAY".equals(action)) {
+            int idx = masked.lastIndexOf('：');
+            if (idx >= 0 && idx + 1 < masked.length()) {
+                masked = masked.substring(0, idx + 1) + DataMaskingUtil.maskBankRef(masked.substring(idx + 1));
+            }
+        }
+        return masked;
     }
 
     private static float writeLine(PDPageContentStream cs, FontBundle fonts, int size, float x, float y, String text) throws Exception {
@@ -346,22 +406,32 @@ public class ArchiveVoucherService {
             TrueTypeCollection ttc = null;
             try {
                 ttc = new TrueTypeCollection(cachedTtcFile);
-                TrueTypeFont ttf = ttc.getFontByName("SimSun");
-                if (ttf == null) {
-                    ttf = ttc.getFontByName("MicrosoftYaHei");
+                PDFont loaded = null;
+                for (String preferred : List.of("SimSun", "MicrosoftYaHei", "WenQuanYiZenHei")) {
+                    TrueTypeFont candidate = ttc.getFontByName(preferred);
+                    if (candidate != null) {
+                        try {
+                            loaded = PDType0Font.load(doc, candidate, true);
+                            break;
+                        } catch (Exception ignored) {
+                        }
+                    }
                 }
-                if (ttf == null) {
-                    ttf = ttc.getFontByName("NotoSansCJKsc-Regular");
-                }
-                if (ttf == null) {
-                    final TrueTypeFont[] first = new TrueTypeFont[1];
+                if (loaded == null) {
+                    final PDFont[] firstLoaded = new PDFont[1];
                     ttc.processAllFonts(f -> {
-                        if (first[0] == null) first[0] = f;
+                        if (firstLoaded[0] != null) {
+                            return;
+                        }
+                        try {
+                            firstLoaded[0] = PDType0Font.load(doc, f, true);
+                        } catch (Exception ignored) {
+                        }
                     });
-                    ttf = first[0];
+                    loaded = firstLoaded[0];
                 }
-                if (ttf != null) {
-                    return new FontBundle(PDType0Font.load(doc, ttf, true), true, ttc);
+                if (loaded != null) {
+                    return new FontBundle(loaded, true, ttc);
                 }
                 ttc.close();
             } catch (Exception ignored) {
@@ -381,24 +451,79 @@ public class ArchiveVoucherService {
             return;
         }
         for (String path : CANDIDATE_FONT_PATHS) {
-            File file = new File(path);
-            if (!file.exists() || !file.isFile()) {
-                continue;
+            if (tryCacheEmbeddableFont(new File(path))) {
+                fontChecked = true;
+                return;
             }
-            try {
-                if (path.toLowerCase().endsWith(".ttf")) {
-                    cachedTtfBytes = Files.readAllBytes(file.toPath());
-                    fontChecked = true;
-                    return;
-                } else if (path.toLowerCase().endsWith(".ttc")) {
-                    cachedTtcFile = file;
-                    fontChecked = true;
-                    return;
+        }
+        File linuxFontsDir = new File("/usr/share/fonts");
+        if (linuxFontsDir.exists() && linuxFontsDir.isDirectory()) {
+            try (Stream<Path> walk = Files.walk(linuxFontsDir.toPath(), 4)) {
+                List<File> discovered = walk
+                        .filter(Files::isRegularFile)
+                        .map(Path::toFile)
+                        .filter(f -> {
+                            String n = f.getName().toLowerCase(Locale.ROOT);
+                            return (n.endsWith(".ttf") || n.endsWith(".ttc"))
+                                    && (n.contains("wqy") || n.contains("zenhei") || n.contains("cjk")
+                                    || n.contains("hei") || n.contains("song") || n.contains("uming") || n.contains("droid"));
+                        })
+                        .toList();
+                for (File candidate : discovered) {
+                    if (tryCacheEmbeddableFont(candidate)) {
+                        fontChecked = true;
+                        return;
+                    }
                 }
             } catch (Exception ignored) {
             }
         }
         fontChecked = true;
+    }
+
+    /**
+     * 预验证 PDFBox PDType0Font 是否真正支持嵌入并编码中文（自动过滤使用 OpenType CFF 轮廓而无法被 PDFBox 子集化的 TTC）。
+     */
+    private static boolean tryCacheEmbeddableFont(File file) {
+        if (file == null || !file.exists() || !file.isFile()) {
+            return false;
+        }
+        String lower = file.getName().toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".ttf")) {
+            try (PDDocument probe = new PDDocument()) {
+                byte[] bytes = Files.readAllBytes(file.toPath());
+                PDFont font = PDType0Font.load(probe, new ByteArrayInputStream(bytes), true);
+                font.encode("发票凭证");
+                cachedTtfBytes = bytes;
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+        if (lower.endsWith(".ttc")) {
+            try (PDDocument probe = new PDDocument();
+                 TrueTypeCollection ttc = new TrueTypeCollection(file)) {
+                final TrueTypeFont[] picked = new TrueTypeFont[1];
+                ttc.processAllFonts(f -> {
+                    if (picked[0] != null) {
+                        return;
+                    }
+                    try {
+                        PDFont loaded = PDType0Font.load(probe, f, true);
+                        loaded.encode("发票凭证");
+                        picked[0] = f;
+                    } catch (Exception ignored) {
+                    }
+                });
+                if (picked[0] != null) {
+                    cachedTtcFile = file;
+                    return true;
+                }
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+        return false;
     }
 
     public record FontBundle(PDFont font, boolean cjkSupported, TrueTypeCollection ownedTtc) implements AutoCloseable {

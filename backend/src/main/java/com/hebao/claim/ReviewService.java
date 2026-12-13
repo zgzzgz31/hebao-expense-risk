@@ -4,6 +4,7 @@ import com.hebao.admin.ApprovalFlowService;
 import com.hebao.admin.DepartmentBudgetService;
 import com.hebao.common.BusinessException;
 import com.hebao.common.ConfigCacheService;
+import com.hebao.common.DataMaskingUtil;
 import com.hebao.common.HebaoMetrics;
 import com.hebao.file.ArchiveVoucherService;
 import com.hebao.notify.NotificationService;
@@ -384,7 +385,7 @@ public class ReviewService {
         expenseClaimRepository.save(claim);
         notificationService.notifyUser(claim.getUserId(), claimId, "报销单 " + claim.getClaimNo() + " 已完成打款");
         hebaoMetrics.recordStatusTransition(claim.getStatus());
-        notificationService.pushClaimUpdated(claim.getUserId(), claimId, claim.getClaimNo(), claim.getStatus(), ref);
+        notificationService.pushClaimUpdated(claim.getUserId(), claimId, claim.getClaimNo(), claim.getStatus(), DataMaskingUtil.maskBankRef(ref));
 
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override

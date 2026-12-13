@@ -25,8 +25,8 @@ public enum ClaimStatus {
     private Set<ClaimStatus> allowedNext() {
         return switch (this) {
             case RECOGNIZING -> EnumSet.of(PENDING_FINANCE, PENDING_MANAGER, REJECTED, CANCELLED);
-            case PENDING_FINANCE -> EnumSet.of(PENDING_MANAGER, REJECTED, CANCELLED);
-            case PENDING_MANAGER -> EnumSet.of(PENDING_MANAGER, APPROVED, REJECTED);
+            case PENDING_FINANCE -> EnumSet.of(RECOGNIZING, PENDING_MANAGER, REJECTED, CANCELLED);
+            case PENDING_MANAGER -> EnumSet.of(PENDING_MANAGER, APPROVED, REJECTED, CANCELLED);
             case APPROVED -> EnumSet.of(PAID);
             case PAID, REJECTED, CANCELLED -> EnumSet.noneOf(ClaimStatus.class);
         };

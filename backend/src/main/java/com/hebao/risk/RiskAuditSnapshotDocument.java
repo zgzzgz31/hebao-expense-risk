@@ -58,6 +58,28 @@ public class RiskAuditSnapshotDocument {
         return doc;
     }
 
+    public RiskAuditSnapshotDocument maskedCopy(
+            Map<String, Object> maskedRuleConfigs,
+            List<InvoiceFactSnapshot> maskedFacts,
+            List<HitSnapshot> maskedHits
+    ) {
+        RiskAuditSnapshotDocument copy = new RiskAuditSnapshotDocument();
+        copy.id = this.id;
+        copy.claimId = this.claimId;
+        copy.claimNo = this.claimNo;
+        copy.trigger = this.trigger;
+        copy.traceId = this.traceId;
+        copy.durationMs = this.durationMs;
+        copy.finalLevel = this.finalLevel;
+        copy.riskScore = this.riskScore;
+        copy.ruleConfigsSnapshot = maskedRuleConfigs;
+        copy.invoiceFactsSnapshot = maskedFacts;
+        copy.hits = maskedHits;
+        copy.ruleDurationsMs = this.ruleDurationsMs;
+        copy.createdAt = this.createdAt;
+        return copy;
+    }
+
     public String getId() {
         return id;
     }

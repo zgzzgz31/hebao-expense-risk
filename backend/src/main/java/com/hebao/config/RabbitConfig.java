@@ -170,7 +170,7 @@ public class RabbitConfig {
             }
         };
         factory.setAdviceChain(RetryInterceptorBuilder.stateless()
-                .maxAttempts(3)
+                .maxAttempts(4)
                 .backOffOptions(1000L, 2.0, 4000L)
                 .recoverer(recoverer)
                 .build());

@@ -283,7 +283,8 @@ public class ClaimService {
         if (!ExpenseClaim.APPROVED.equals(claim.getStatus()) && !ExpenseClaim.PAID.equals(claim.getStatus())) {
             throw new BusinessException(400, "只有审批通过或已打款的单据支持导出归档凭证");
         }
-        InputStream stream = archiveVoucherService.openVoucherStream(claim);
+        boolean maskSensitive = user.getRole() != Role.FINANCE && user.getRole() != Role.ADMIN;
+        InputStream stream = archiveVoucherService.openVoucherStream(claim, maskSensitive);
         return new VoucherStream(stream, claim.getClaimNo() + "-voucher.pdf");
     }
 
@@ -301,7 +302,7 @@ public class ClaimService {
 
     public List<ClaimSummary> list() {
         AppUser user = currentUser.require();
-        Specification<ExpenseClaim> spec = buildSpec(user, null, null, null, null);
+        Specification<ExpenseClaim> spec = buildSpec(user, null, null, null, null, false);
         List<ExpenseClaim> claims = expenseClaimRepository.findAll(
                 spec,
                 Sort.by(Sort.Direction.DESC, "submittedAt")
@@ -320,7 +321,7 @@ public class ClaimService {
         AppUser user = currentUser.require();
         int safePage = Math.max(0, page);
         int safeSize = Math.min(100, Math.max(1, size));
-        Specification<ExpenseClaim> spec = buildSpec(user, status, riskLevel, expenseTypeId, keyword);
+        Specification<ExpenseClaim> spec = buildSpec(user, status, riskLevel, expenseTypeId, keyword, true);
         Page<ExpenseClaim> result = expenseClaimRepository.findAll(
                 spec,
                 PageRequest.of(safePage, safeSize, Sort.by(Sort.Direction.DESC, "submittedAt"))
@@ -336,7 +337,7 @@ public class ClaimService {
 
     public byte[] exportCsv(String status, String riskLevel, Long expenseTypeId, String keyword) {
         AppUser user = currentUser.require();
-        Specification<ExpenseClaim> spec = buildSpec(user, status, riskLevel, expenseTypeId, keyword);
+        Specification<ExpenseClaim> spec = buildSpec(user, status, riskLevel, expenseTypeId, keyword, true);
         List<ClaimSummary> rows = toSummaries(expenseClaimRepository.findAll(
                 spec,
                 PageRequest.of(0, 2000, Sort.by(Sort.Direction.DESC, "submittedAt"))
@@ -366,7 +367,8 @@ public class ClaimService {
             String status,
             String riskLevel,
             Long expenseTypeId,
-            String keyword
+            String keyword,
+            boolean fullFinanceLedger
     ) {
         return (root, query, cb) -> {
             List<Predicate> predicates = new ArrayList<>();
@@ -393,12 +395,21 @@ public class ClaimService {
                                     cb.equal(opRoot.get("operatorId"), user.getId()),
                                     cb.equal(opRoot.get("action"), "TO_FINANCE")
                             ));
+                    List<String> financeStatuses = fullFinanceLedger
+                            ? List.of(
+                            ExpenseClaim.PENDING_FINANCE,
+                            ExpenseClaim.PENDING_MANAGER,
+                            ExpenseClaim.APPROVED,
+                            ExpenseClaim.PAID,
+                            ExpenseClaim.REJECTED
+                    )
+                            : List.of(
+                            ExpenseClaim.PENDING_FINANCE,
+                            ExpenseClaim.APPROVED,
+                            ExpenseClaim.PAID
+                    );
                     predicates.add(cb.or(
-                            root.get("status").in(List.of(
-                                    ExpenseClaim.PENDING_FINANCE,
-                                    ExpenseClaim.APPROVED,
-                                    ExpenseClaim.PAID
-                            )),
+                            root.get("status").in(financeStatuses),
                             root.get("id").in(operatedSub)
                     ));
                 }
@@ -637,23 +648,9 @@ public class ClaimService {
                 ext.tamperNotes()
         );
         if (!doc.isSuccess()) {
-            return InvoiceRecognitionDocument.failure(
-                    doc.getClaimId(),
-                    doc.getModelName(),
-                    doc.getExtractorMode(),
-                    doc.getTraceId(),
-                    DataMaskingUtil.maskEmbeddedTaxNos(doc.getErrorMessage())
-            );
+            return doc.maskedCopy(null, DataMaskingUtil.maskEmbeddedTaxNos(doc.getErrorMessage()));
         }
-        return InvoiceRecognitionDocument.create(
-                doc.getInvoiceId(),
-                doc.getClaimId(),
-                doc.getModelName(),
-                doc.getExtractorMode(),
-                doc.getTraceId(),
-                doc.getDurationMs(),
-                maskedExt
-        );
+        return doc.maskedCopy(maskedExt, null);
     }
 
     private static RiskAuditSnapshotDocument maskAuditSnapshotDoc(RiskAuditSnapshotDocument doc) {
@@ -693,19 +690,7 @@ public class ClaimService {
                         h.invoiceId()
                 ))
                 .toList();
-        return RiskAuditSnapshotDocument.create(
-                doc.getClaimId(),
-                doc.getClaimNo(),
-                doc.getTrigger(),
-                doc.getTraceId(),
-                doc.getDurationMs(),
-                doc.getFinalLevel(),
-                doc.getRiskScore(),
-                maskedCfg,
-                maskedFacts,
-                maskedHits,
-                doc.getRuleDurationsMs()
-        );
+        return doc.maskedCopy(maskedCfg, maskedFacts, maskedHits);
     }
 
     public AiAssistantService.AuditCopilotView aiCopilot(Long claimId) {
@@ -728,8 +713,12 @@ public class ClaimService {
                 .filter(s -> s != null && !s.isBlank())
                 .distinct()
                 .toList();
+        boolean showRawTaxNo = user.getRole() == Role.FINANCE || user.getRole() == Role.ADMIN;
         List<String> hits = riskHitRepository.findByClaimId(claimId).stream()
-                .map(h -> h.getRuleCode() + "(" + h.getLevel().name() + "): " + h.getMessage())
+                .map(h -> {
+                    String msg = showRawTaxNo ? h.getMessage() : DataMaskingUtil.maskEmbeddedTaxNos(h.getMessage());
+                    return h.getRuleCode() + "(" + h.getLevel().name() + "): " + msg;
+                })
                 .toList();
 
         long histCount = 0L;
@@ -793,10 +782,15 @@ public class ClaimService {
         Map<Long, String> deptNames = new HashMap<>();
         departmentRepository.findAll().forEach(d -> deptNames.put(d.getId(), d.getName()));
 
+        boolean showRawTaxNo = canCurrentUserSeeRawTaxNo();
+
         return claims.stream().map(claim -> {
             AppUser owner = users.get(claim.getUserId());
             String applicantName = owner == null ? "" : owner.getDisplayName();
             String deptName = owner == null ? "" : deptNames.getOrDefault(owner.getDepartmentId(), "");
+            String summaryReason = showRawTaxNo
+                    ? claim.getRejectReason()
+                    : DataMaskingUtil.maskEmbeddedTaxNos(claim.getRejectReason());
             return new ClaimSummary(
                     claim.getId(),
                     claim.getClaimNo(),
@@ -805,7 +799,7 @@ public class ClaimService {
                     typeNames.getOrDefault(claim.getExpenseTypeId(), ""),
                     claim.getSubmittedAt(),
                     claim.getHighestRiskLevel(),
-                    claim.getRejectReason(),
+                    summaryReason,
                     claim.getRiskScore(),
                     applicantName,
                     deptName,
@@ -813,6 +807,15 @@ public class ClaimService {
                     claim.getPaidAt()
             );
         }).toList();
+    }
+
+    private boolean canCurrentUserSeeRawTaxNo() {
+        try {
+            AppUser viewer = currentUser.require();
+            return viewer.getRole() == Role.FINANCE || viewer.getRole() == Role.ADMIN;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     private boolean canView(AppUser user, ExpenseClaim claim) {
@@ -836,8 +839,10 @@ public class ClaimService {
         if (user.getRole() == Role.FINANCE) {
             String status = claim.getStatus();
             if (ExpenseClaim.PENDING_FINANCE.equals(status)
+                    || ExpenseClaim.PENDING_MANAGER.equals(status)
                     || ExpenseClaim.APPROVED.equals(status)
-                    || ExpenseClaim.PAID.equals(status)) {
+                    || ExpenseClaim.PAID.equals(status)
+                    || ExpenseClaim.REJECTED.equals(status)) {
                 return true;
             }
             return operationLogRepository.existsByClaimIdAndOperatorId(claim.getId(), user.getId())

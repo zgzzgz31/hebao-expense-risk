@@ -233,7 +233,10 @@ function renderPie() {
   const map = data.value.byExpenseType || {}
   const entries = Object.entries(map).map(([name, val]) => ({ name, value: Number(val || 0) }))
   pieChart.setOption({
-    tooltip: { trigger: 'item', formatter: '{b}<br/>¥{c} ({d}%)' },
+    tooltip: {
+      trigger: 'item',
+      formatter: (p) => `${escapeHtml(p.name)}<br/>¥${escapeHtml(formatMoney(p.value))} (${Number(p.percent || 0)}%)`
+    },
     legend: { bottom: 0, textStyle: { fontSize: 12 } },
     color: ['#2563eb', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899', '#06b6d4'],
     series: [
@@ -255,7 +258,16 @@ function renderBudget() {
   if (!budgetChart) return
   const list = data.value.departmentBudgets || []
   budgetChart.setOption({
-    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+    tooltip: {
+      trigger: 'axis',
+      axisPointer: { type: 'shadow' },
+      formatter: (items) => {
+        const arr = Array.isArray(items) ? items : [items]
+        const head = escapeHtml(arr[0]?.axisValueLabel || arr[0]?.name || '')
+        const lines = arr.map((it) => `${it.marker || ''}${escapeHtml(it.seriesName)}：¥${escapeHtml(formatMoney(it.value))}`)
+        return [head, ...lines].join('<br/>')
+      }
+    },
     legend: { bottom: 0, textStyle: { fontSize: 12 } },
     grid: { left: 74, right: 24, top: 16, bottom: 38 },
     xAxis: { type: 'value', splitLine: { lineStyle: { color: '#eef2f6' } } },
@@ -294,7 +306,14 @@ function renderRiskChart() {
     const entries = Object.entries(data.value.byRule || {}).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 8)
     riskChart.setOption(
       {
-        tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+        tooltip: {
+          trigger: 'axis',
+          axisPointer: { type: 'shadow' },
+          formatter: (items) => {
+            const it = Array.isArray(items) ? items[0] : items
+            return `${escapeHtml(it?.name || '')}<br/>命中次数：<b>${Number(it?.value || 0)}</b>`
+          }
+        },
         grid: { left: 118, right: 26, top: 16, bottom: 26 },
         xAxis: { type: 'value', minInterval: 1, splitLine: { lineStyle: { color: '#eef2f6' } } },
         yAxis: {

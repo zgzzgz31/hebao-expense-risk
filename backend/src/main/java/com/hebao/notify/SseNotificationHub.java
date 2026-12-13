@@ -23,6 +23,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public class SseNotificationHub {
 
     public static final String REDIS_CHANNEL = "hebao:sse:broadcast";
+    private static final String DISCONNECT_EVENT = "__DISCONNECT__";
     private static final Logger log = LoggerFactory.getLogger(SseNotificationHub.class);
     private static final long TIMEOUT_MS = 30 * 60 * 1000L;
 
@@ -77,12 +78,47 @@ public class SseNotificationHub {
         }
     }
 
+    public void disconnectUser(Long userId) {
+        if (userId == null) {
+            return;
+        }
+        try {
+            String message = objectMapper.writeValueAsString(new BroadcastEnvelope(userId, DISCONNECT_EVENT, null));
+            Long receivers = redis.convertAndSend(REDIS_CHANNEL, message);
+            if (receivers == null || receivers == 0L) {
+                disconnectLocally(userId);
+            }
+        } catch (Exception exception) {
+            disconnectLocally(userId);
+        }
+    }
+
+    public void disconnectLocally(Long userId) {
+        if (userId == null) {
+            return;
+        }
+        List<SseEmitter> list = emitters.remove(userId);
+        if (list == null) {
+            return;
+        }
+        for (SseEmitter emitter : list) {
+            try {
+                emitter.complete();
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
     public void onRedisMessage(String rawMessage) {
         if (rawMessage == null || rawMessage.isBlank()) {
             return;
         }
         try {
             BroadcastEnvelope envelope = objectMapper.readValue(rawMessage, BroadcastEnvelope.class);
+            if (DISCONNECT_EVENT.equals(envelope.eventName())) {
+                disconnectLocally(envelope.userId());
+                return;
+            }
             deliverLocally(envelope.userId(), envelope.eventName(), envelope.payload());
         } catch (Exception exception) {
             log.debug("解析跨实例 SSE 广播消息失败: {}", exception.getMessage());

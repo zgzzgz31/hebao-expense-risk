@@ -3,6 +3,7 @@ package com.hebao.claim;
 import com.hebao.admin.Department;
 import com.hebao.admin.DepartmentRepository;
 import com.hebao.common.BusinessException;
+import com.hebao.common.DataMaskingUtil;
 import com.hebao.common.HebaoMetrics;
 import com.hebao.file.ArchiveVoucherService;
 import com.hebao.notify.NotificationService;
@@ -264,7 +265,7 @@ public class PaymentBatchService {
             notificationService.notifyUser(claim.getUserId(), claim.getId(),
                     "报销单 " + claim.getClaimNo() + " 已通过批量打款（" + batch.getBatchNo() + "）完成入账");
             hebaoMetrics.recordStatusTransition(claim.getStatus());
-            notificationService.pushClaimUpdated(claim.getUserId(), claim.getId(), claim.getClaimNo(), claim.getStatus(), bankRef);
+            notificationService.pushClaimUpdated(claim.getUserId(), claim.getId(), claim.getClaimNo(), claim.getStatus(), DataMaskingUtil.maskBankRef(bankRef));
         }
         batch.markCompleted(bankRef, "已完成 " + claims.size() + " 笔批量打款并生成电子归档凭证");
         batchRepository.save(batch);

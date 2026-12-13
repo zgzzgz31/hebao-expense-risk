@@ -451,6 +451,7 @@ const stepActive = computed(() => {
       if (ops.some((o) => o.action === 'FINANCE_REJECT')) return 1
       return 0
     case 'CANCELLED':
+      if (ops.some((o) => o.action === 'FINANCE_CONFIRM' || o.action === 'RECOGNIZED')) return 2
       return ops.some((o) => o.action === 'TO_FINANCE') ? 1 : 0
     default:
       return 0

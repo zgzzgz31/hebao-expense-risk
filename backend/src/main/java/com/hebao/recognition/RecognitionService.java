@@ -205,13 +205,42 @@ public class RecognitionService {
     }
 
     /**
-     * 当 Spring Retry 3 次指数退避重试耗尽并投入 q.recognize.dlq 后触发：记录 MongoDB 失败审计并将单据转财务兜底。
+     * 当 Spring Retry 指数退避重试耗尽并投入 q.recognize.dlq 后触发：记录 MongoDB 失败审计并将单据转财务兜底。
      */
     public void onDlqExhausted(ClaimMessage message, Throwable cause) {
         Long claimId = message.claimId();
         String errMsg = cause == null ? "识票重试耗尽转入死信队列" : cause.getMessage();
         saveFailureRecognitionDoc(claimId, errMsg);
         self.markFailure(claimId, "识票服务重试耗尽已转入死信队列，待财务人工核验", "RECOGNITION_FAILED");
+    }
+
+    /**
+     * 死信队列重放前置自愈：若单据因识票异常暂挂于 PENDING_FINANCE 且财务尚未人工确认票面，则安全重置回 RECOGNIZING 重新执行自动识票。
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean prepareForDlqReplay(Long claimId) {
+        if (claimId == null) {
+            return false;
+        }
+        ExpenseClaim claim = expenseClaimRepository.lockById(claimId).orElse(null);
+        if (claim == null) {
+            return false;
+        }
+        if (ExpenseClaim.RECOGNIZING.equals(claim.getStatus())) {
+            return true;
+        }
+        if (!ExpenseClaim.PENDING_FINANCE.equals(claim.getStatus())) {
+            return false;
+        }
+        List<InvoiceRecord> invoices = invoiceRecordRepository.lockByClaimId(claimId);
+        if (invoices.stream().anyMatch(InvoiceRecord::isConfirmed)) {
+            return false;
+        }
+        invoices.forEach(InvoiceRecord::clearOccupy);
+        claim.moveTo(ExpenseClaim.RECOGNIZING, null);
+        operationLogRepository.save(OperationLog.of(claimId, null, "DLQ_REPLAY", "死信队列原路由重放，重新触发自动识票"));
+        hebaoMetrics.recordStatusTransition(claim.getStatus());
+        return true;
     }
 
     private void saveFailureRecognitionDoc(Long claimId, String errorMessage) {
