@@ -220,6 +220,7 @@ async function connectSse() {
     notice.refresh()
     try {
       const payload = JSON.parse(event.data)
+      window.dispatchEvent(new CustomEvent('hebao:notification-received', { detail: payload }))
       ElNotification({
         title: '新业务通知',
         message: payload.title || '您有一条新的报销处理通知',

@@ -130,9 +130,11 @@ public class ArchiveVoucherService {
     }
 
     public byte[] generatePdfBytes(ExpenseClaim claim, boolean maskSensitive) {
-        AppUser applicant = appUserRepository.findById(claim.getUserId()).orElse(null);
+        AppUser applicant = claim.getUserId() == null ? null : appUserRepository.findById(claim.getUserId()).orElse(null);
         String applicantName = applicant == null ? "" : applicant.getDisplayName();
-        String deptName = applicant == null ? "" : departmentRepository.findById(applicant.getDepartmentId()).map(Department::getName).orElse("");
+        String deptName = (applicant == null || applicant.getDepartmentId() == null)
+                ? ""
+                : departmentRepository.findById(applicant.getDepartmentId()).map(Department::getName).orElse("");
         Map<Long, String> typeNames = new HashMap<>();
         expenseTypeRepository.findAll().forEach(t -> typeNames.put(t.getId(), t.getName()));
         List<ClaimItem> items = claim.getId() == null ? List.of() : claimItemRepository.findByClaimIdOrderByIdAsc(claim.getId());
@@ -364,7 +366,10 @@ public class ArchiveVoucherService {
             pageNo++;
             y = TOP_Y;
             if (pageNo > 1) {
-                drawRawLine(8, 48f, "报销电子归档凭证（续页 " + pageNo + "） - 单号: " + claimNo);
+                String contHeader = fonts.cjkSupported()
+                        ? "报销电子归档凭证（续页 " + pageNo + "） - 单号: " + claimNo
+                        : toAsciiSafe("Expense Voucher (Page " + pageNo + ") - ClaimNo: " + claimNo);
+                drawRawLine(8, 48f, sanitizeForFont(fonts.font(), contHeader));
                 y -= 6f;
             }
         }

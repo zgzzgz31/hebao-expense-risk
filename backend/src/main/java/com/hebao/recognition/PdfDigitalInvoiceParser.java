@@ -200,6 +200,10 @@ public class PdfDigitalInvoiceParser {
                     if (start1 != 0 || len1 <= 0 || start2 <= start1 + len1 || len2 <= 0 || signedEnd > pdfBytes.length) {
                         return new TamperAssessment(85, "PDF 电子签章 ByteRange 覆盖范围异常，疑似伪造或截断签章");
                     }
+                    // 校验两段签名区间之间的间隙仅为合法的 /Contents <HEX...> 十六进制签名值，防止中间留出巨额未签名篡改区
+                    if (!isPureHexSignatureGap(pdfBytes, (int) (start1 + len1), (int) start2)) {
+                        return new TamperAssessment(85, "PDF 电子签章 ByteRange 间隙存在非签名未保护字节，疑似伪造或篡改");
+                    }
                     hasValidCoveredSignature = true;
                     maxSignedEnd = Math.max(maxSignedEnd, signedEnd);
                 }
@@ -239,6 +243,27 @@ public class PdfDigitalInvoiceParser {
         } catch (Exception ignored) {
             return new TamperAssessment(0, null);
         }
+    }
+
+    private static boolean isPureHexSignatureGap(byte[] pdfBytes, int gapStart, int gapEnd) {
+        if (gapStart < 0 || gapEnd > pdfBytes.length || gapEnd - gapStart < 4) {
+            return false;
+        }
+        if (pdfBytes[gapStart] != '<' || pdfBytes[gapEnd - 1] != '>') {
+            return false;
+        }
+        int hexDigits = 0;
+        for (int i = gapStart + 1; i < gapEnd - 1; i++) {
+            byte b = pdfBytes[i];
+            boolean isHex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+            boolean isWs = b == ' ' || b == '\t' || b == '\r' || b == '\n';
+            if (isHex) {
+                hexDigits++;
+            } else if (!isWs) {
+                return false;
+            }
+        }
+        return hexDigits >= 2;
     }
 
     private static int countEofMarkers(byte[] pdfBytes) {

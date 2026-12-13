@@ -46,7 +46,7 @@ export const RULE_META = {
   R003: { name: '缺票校验', level: 'REJECT', desc: '报销申报金额不得高于关联发票价税合计总额' },
   R004: { name: '费用标准限额控制', level: 'MANUAL/REJECT', desc: '超过标准但未超浮动比例转财务，超过上限自动驳回' },
   R005: { name: '连号发票异常检测', level: 'MANUAL', desc: '同销方短期内开具相邻号码发票，支持单内与跨单检测' },
-  R006: { name: '票面关键字段完整性', level: 'MANUAL', desc: '购方抬头、发票号码、开票日期或价税合计缺失时转人工核验' },
+  R006: { name: '票面关键字段完整性', level: 'MANUAL', desc: '购方抬头、企业购方税号、发票号码、开票日期或价税合计缺失时转人工核验' },
   R007: { name: '高频报销行为监控', level: 'MANUAL', desc: '滚动周期内报销单提交频次超过阈值转人工复核' },
   R008: { name: '大额单据与发票预警', level: 'MANUAL', desc: '单张发票或整单金额达到大额阈值时触发人工复核与二级审批' },
   R009: { name: '发票开票日期异常', level: 'MANUAL', desc: '拦截未来日期发票或开票距今超过有效天数的超期发票' },

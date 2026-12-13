@@ -64,6 +64,56 @@ class RefreshTokenGraceWindowIntegrationTest {
                 .andExpect(status().isUnauthorized());
     }
 
+    @Test
+    void trueSimultaneousMultiTabRefreshDoesNotRaceInto401() throws Exception {
+        for (int round = 0; round < 5; round++) {
+            String loginBody = mockMvc.perform(post("/api/auth/login")
+                            .header("X-Forwarded-For", "10.30.1." + (round + 1))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"username\":\"employee\",\"password\":\"Test123456\"}"))
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString();
+            String rt1 = extractStr(loginBody, "refreshToken");
+
+            java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(2);
+            java.util.concurrent.CountDownLatch go = new java.util.concurrent.CountDownLatch(1);
+            try (java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+                var f1 = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                    ready.countDown();
+                    try {
+                        go.await();
+                        return mockMvc.perform(post("/api/auth/refresh")
+                                        .contentType(MediaType.APPLICATION_JSON)
+                                        .content("{\"refreshToken\":\"" + rt1 + "\"}"))
+                                .andReturn().getResponse();
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }, pool);
+                var f2 = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                    ready.countDown();
+                    try {
+                        go.await();
+                        return mockMvc.perform(post("/api/auth/refresh")
+                                        .contentType(MediaType.APPLICATION_JSON)
+                                        .content("{\"refreshToken\":\"" + rt1 + "\"}"))
+                                .andReturn().getResponse();
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }, pool);
+                ready.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                go.countDown();
+                var r1 = f1.get(10, java.util.concurrent.TimeUnit.SECONDS);
+                var r2 = f2.get(10, java.util.concurrent.TimeUnit.SECONDS);
+                assertEquals(200, r1.getStatus(), "Tab A simultaneous refresh must succeed (round " + round + ")");
+                assertEquals(200, r2.getStatus(), "Tab B simultaneous refresh must succeed via in-flight grace wait (round " + round + ")");
+                assertEquals(extractStr(r1.getContentAsString(), "token"), extractStr(r2.getContentAsString(), "token"));
+                assertEquals(extractStr(r1.getContentAsString(), "refreshToken"), extractStr(r2.getContentAsString(), "refreshToken"));
+            }
+        }
+    }
+
     private static String extractStr(String json, String field) {
         return json.replaceAll("(?s).*\"" + field + "\":\"([^\"]+)\".*", "$1");
     }

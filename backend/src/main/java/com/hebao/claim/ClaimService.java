@@ -39,9 +39,11 @@ import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.InputStream;
 import java.math.BigDecimal;
@@ -49,6 +51,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -87,6 +90,7 @@ public class ClaimService {
     private final AiAssistantService aiAssistantService;
     private final InvoiceWalletService invoiceWalletService;
     private final HebaoMetrics hebaoMetrics;
+    private final TransactionTemplate txTemplate;
 
     public ClaimService(
             CurrentUser currentUser,
@@ -111,7 +115,8 @@ public class ClaimService {
             ArchiveVoucherService archiveVoucherService,
             AiAssistantService aiAssistantService,
             InvoiceWalletService invoiceWalletService,
-            HebaoMetrics hebaoMetrics
+            HebaoMetrics hebaoMetrics,
+            PlatformTransactionManager transactionManager
     ) {
         this.currentUser = currentUser;
         this.expenseTypeRepository = expenseTypeRepository;
@@ -136,9 +141,9 @@ public class ClaimService {
         this.aiAssistantService = aiAssistantService;
         this.invoiceWalletService = invoiceWalletService;
         this.hebaoMetrics = hebaoMetrics;
+        this.txTemplate = new TransactionTemplate(transactionManager);
     }
 
-    @Transactional
     public ClaimCreated create(@Valid CreateClaimRequest request) {
         AppUser user = currentUser.require();
         if (!CurrentUser.canSubmit(user)) {
@@ -200,75 +205,80 @@ public class ClaimService {
             throw new BusinessException(400, "文件不存在或已使用");
         }
 
-        // 3. 参数与文件均合法后再原子加防抖锁 + 滑动窗口限流，若后续事务回滚则自动释放防抖锁
+        // 3. 事务外确保当月部门预算行已初始化（零长事务持锁、零跨月并发死锁）
+        if (user.getDepartmentId() != null) {
+            departmentBudgetService.ensureDepartmentMonthInitialized(
+                    user.getDepartmentId(),
+                    YearMonth.now(SHANGHAI).toString()
+            );
+        }
+
+        // 4. 参数与文件均合法后再原子加防抖锁 + 滑动窗口限流，若后续事务回滚则自动释放防抖锁
         Boolean first = redis.opsForValue().setIfAbsent(debounceKey, "1", Duration.ofSeconds(10));
         if (!Boolean.TRUE.equals(first)) {
             throw new BusinessException(400, "请勿频繁提交");
         }
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCompletion(int status) {
-                    if (status != TransactionSynchronization.STATUS_COMMITTED) {
-                        try {
-                            redis.delete(debounceKey);
-                        } catch (RuntimeException ignored) {
-                        }
-                    }
-                }
-            });
-        }
-        rateLimiter.checkLimit("rate:claim:submit:" + user.getId(), 10, 60);
-
-        ExpenseClaim claim = expenseClaimRepository.save(ExpenseClaim.create(
-                claimNumberService.next(),
-                user.getId(),
-                expenseType.getId(),
-                request.reason().trim(),
-                request.claimAmount(),
-                idempKey
-        ));
-        departmentBudgetService.freezeForClaim(claim, user.getDepartmentId());
-        expenseClaimRepository.save(claim);
-
-        if (itemInputs != null && !itemInputs.isEmpty()) {
-            for (ClaimItemInput itemInput : itemInputs) {
-                claimItemRepository.save(ClaimItem.create(
-                        claim.getId(),
-                        itemInput.expenseTypeId(),
-                        itemInput.amount(),
-                        itemInput.description() == null ? request.reason().trim() : itemInput.description().trim(),
-                        itemInput.occurredDate()
+        try {
+            rateLimiter.checkLimit("rate:claim:submit:" + user.getId(), 10, 60);
+            String claimNo = claimNumberService.next();
+            return txTemplate.execute(status -> {
+                ExpenseClaim claim = expenseClaimRepository.save(ExpenseClaim.create(
+                        claimNo,
+                        user.getId(),
+                        expenseType.getId(),
+                        request.reason().trim(),
+                        request.claimAmount(),
+                        idempKey
                 ));
-            }
-        } else {
-            claimItemRepository.save(ClaimItem.create(
-                    claim.getId(),
-                    expenseType.getId(),
-                    request.claimAmount(),
-                    request.reason().trim(),
-                    LocalDate.now(SHANGHAI)
-            ));
-        }
+                departmentBudgetService.freezeForClaim(claim, user.getDepartmentId());
+                expenseClaimRepository.save(claim);
 
-        for (UploadedFile file : files) {
-            int updated = uploadedFileRepository.attach(file.getId(), user.getId(), claim.getId());
-            if (updated != 1) {
-                throw new BusinessException(400, "文件不存在或已使用");
+                if (itemInputs != null && !itemInputs.isEmpty()) {
+                    for (ClaimItemInput itemInput : itemInputs) {
+                        claimItemRepository.save(ClaimItem.create(
+                                claim.getId(),
+                                itemInput.expenseTypeId(),
+                                itemInput.amount(),
+                                itemInput.description() == null ? request.reason().trim() : itemInput.description().trim(),
+                                itemInput.occurredDate()
+                        ));
+                    }
+                } else {
+                    claimItemRepository.save(ClaimItem.create(
+                            claim.getId(),
+                            expenseType.getId(),
+                            request.claimAmount(),
+                            request.reason().trim(),
+                            LocalDate.now(SHANGHAI)
+                    ));
+                }
+
+                for (UploadedFile file : files) {
+                    int updated = uploadedFileRepository.attach(file.getId(), user.getId(), claim.getId());
+                    if (updated != 1) {
+                        throw new BusinessException(400, "文件不存在或已使用");
+                    }
+                    invoiceRecordRepository.save(InvoiceRecord.fromFile(
+                            claim.getId(),
+                            file.getObjectKey(),
+                            file.getSha256(),
+                            file.getContentType(),
+                            file.getOriginalName()
+                    ));
+                }
+                invoiceWalletService.markUsedByFiles(fileIds, claim.getId());
+                operationLogRepository.save(OperationLog.submit(claim.getId(), user.getId()));
+                hebaoMetrics.recordSubmitted(expenseType.getName());
+                claimEventPublisher.publishRecognize(claim.getId());
+                return new ClaimCreated(claim.getId(), claim.getClaimNo(), claim.getStatus());
+            });
+        } catch (RuntimeException exception) {
+            try {
+                redis.delete(debounceKey);
+            } catch (RuntimeException ignored) {
             }
-            invoiceRecordRepository.save(InvoiceRecord.fromFile(
-                    claim.getId(),
-                    file.getObjectKey(),
-                    file.getSha256(),
-                    file.getContentType(),
-                    file.getOriginalName()
-            ));
+            throw exception;
         }
-        invoiceWalletService.markUsedByFiles(fileIds, claim.getId());
-        operationLogRepository.save(OperationLog.submit(claim.getId(), user.getId()));
-        hebaoMetrics.recordSubmitted(expenseType.getName());
-        claimEventPublisher.publishRecognize(claim.getId());
-        return new ClaimCreated(claim.getId(), claim.getClaimNo(), claim.getStatus());
     }
 
     @Transactional

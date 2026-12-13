@@ -52,10 +52,8 @@ public class ApprovalFlowService {
             if (itemRule == null) {
                 continue;
             }
-            boolean raisesControl = (itemRule.isRequireFinanceReview() && !requireFinance)
-                    || (itemRule.isRequireDirector() && !requireDirector);
             if (winningRule == null
-                    || raisesControl
+                    || controlRank(itemRule) > controlRank(winningRule)
                     || (controlRank(itemRule) == controlRank(winningRule) && itemRule.getPriority() < winningRule.getPriority())) {
                 winningRule = itemRule;
             }

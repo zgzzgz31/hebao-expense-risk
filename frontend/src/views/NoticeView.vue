@@ -115,10 +115,12 @@ async function markAll() {
 onMounted(() => {
   load()
   window.addEventListener('hebao:claim-updated', load)
+  window.addEventListener('hebao:notification-received', load)
 })
 
 onUnmounted(() => {
   window.removeEventListener('hebao:claim-updated', load)
+  window.removeEventListener('hebao:notification-received', load)
 })
 </script>
 

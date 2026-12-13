@@ -216,23 +216,36 @@ class EnterpriseV6HardeningIntegrationTest {
         assertTrue(deleted >= 1);
         assertFalse(outboxEventRepository.existsById(oldSent.getId()));
 
-        // 验证同部门 12 并发 freezeForClaim 零 OptimisticLockException（修复 Hibernate L1 缓存旧 @Version 导致并发 409）
+        // 验证同部门 12 并发 freezeForClaim（涵盖事务内冷月与事务外冷月，零 InnoDB 死锁且零 OptimisticLockException）
         AppUser emp = userRepository.findByUsername("employee").orElseThrow();
         List<ExpenseClaim> concurrentClaims = new ArrayList<>();
+        String coldMonth = "2029-" + String.format("%02d", 1 + (Math.abs(UUID.randomUUID().hashCode()) % 12));
         for (int i = 0; i < 12; i++) {
             ExpenseClaim c = ExpenseClaim.create(
                     "BXCON" + UUID.randomUUID().toString().substring(0, 7).toUpperCase(),
                     emp.getId(), 2L, "同部门高并发预算冻结锁测试", new BigDecimal("10.00")
             );
-            c.updateBudgetState("2029-05", ExpenseClaim.BUDGET_NONE);
+            c.updateBudgetState(coldMonth, ExpenseClaim.BUDGET_NONE);
             concurrentClaims.add(claimRepository.save(c));
         }
+        TransactionTemplate innerTx = new TransactionTemplate(transactionManager);
+        java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(concurrentClaims.size());
+        java.util.concurrent.CountDownLatch go = new java.util.concurrent.CountDownLatch(1);
         try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
             List<CompletableFuture<Void>> futures = concurrentClaims.stream()
-                    .map(c -> CompletableFuture.runAsync(
-                            () -> departmentBudgetService.freezeForClaim(c, emp.getDepartmentId()), pool))
+                    .map(c -> CompletableFuture.runAsync(() -> {
+                        ready.countDown();
+                        try {
+                            go.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        innerTx.executeWithoutResult(st -> departmentBudgetService.freezeForClaim(c, emp.getDepartmentId()));
+                    }, pool))
                     .toList();
-            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).get(10, TimeUnit.SECONDS);
+            ready.await(5, TimeUnit.SECONDS);
+            go.countDown();
+            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).get(15, TimeUnit.SECONDS);
         } finally {
             concurrentClaims.forEach(c -> {
                 if (ExpenseClaim.BUDGET_FROZEN.equals(c.getBudgetState())) {
@@ -379,6 +392,15 @@ class EnterpriseV6HardeningIntegrationTest {
         assertTrue(parsed.isPresent());
         assertTrue(parsed.get().tamperRiskScore() >= 55, "空签章字典不可绕过 PDF 防伪检测");
 
+        // 伪造 ByteRange 间隙包含大段未签名内容（即使 signedEnd 覆盖文件尾部）仍必须被防伪拦截
+        byte[] forgedGapPdf = createPdfWithForgedUnsignedByteRangeGap();
+        try (PDDocument loadedForged = Loader.loadPDF(forgedGapPdf)) {
+            Object forgedAssessment = ReflectionTestUtils.invokeMethod(
+                    PdfDigitalInvoiceParser.class, "assessPdfIntegrity", loadedForged, forgedGapPdf);
+            int forgedScore = (int) ReflectionTestUtils.invokeMethod(forgedAssessment, "score");
+            assertTrue(forgedScore >= 80, "ByteRange 中间留出未签名篡改间隙必须检出高危篡改: " + forgedScore);
+        }
+
         // 超大页面尺寸自动下调渲染 DPI 防止 OOM
         PDPage giantPage = new PDPage(new PDRectangle(10_000f, 10_000f));
         float safeDpi = ReflectionTestUtils.invokeMethod(PdfDigitalInvoiceParser.class, "computeSafeRenderDpi", giantPage);
@@ -435,13 +457,43 @@ class EnterpriseV6HardeningIntegrationTest {
             String text = new PDFTextStripper().getText(doc);
             assertTrue(text.contains(payRef), "打款后的电子归档凭证必须强制刷新包含银行流水号");
         }
+
+        // 3. 无 CJK 字体（降级 Helvetica）场景下多页续页页眉仍能正常生成不抛 IllegalArgumentException
+        Object oldFontChecked = ReflectionTestUtils.getField(ArchiveVoucherService.class, "fontChecked");
+        Object oldTtf = ReflectionTestUtils.getField(ArchiveVoucherService.class, "cachedTtfBytes");
+        Object oldTtc = ReflectionTestUtils.getField(ArchiveVoucherService.class, "cachedTtcFile");
+        try {
+            ReflectionTestUtils.setField(ArchiveVoucherService.class, "fontChecked", true);
+            ReflectionTestUtils.setField(ArchiveVoucherService.class, "cachedTtfBytes", null);
+            ReflectionTestUtils.setField(ArchiveVoucherService.class, "cachedTtcFile", null);
+            ExpenseClaim latestPaid = claimRepository.findById(claim.getId()).orElseThrow();
+            byte[] asciiMultiPagePdf = archiveVoucherService.generatePdfBytes(latestPaid, true);
+            try (PDDocument doc = Loader.loadPDF(asciiMultiPagePdf)) {
+                assertTrue(doc.getNumberOfPages() >= 2, "Helvetica 降级模式下仍应正常多页分页渲染");
+                String text = new PDFTextStripper().getText(doc);
+                assertTrue(text.contains("Page 2"), "Helvetica 续页页眉应安全降级为 ASCII");
+            }
+        } finally {
+            ReflectionTestUtils.setField(ArchiveVoucherService.class, "fontChecked", oldFontChecked);
+            ReflectionTestUtils.setField(ArchiveVoucherService.class, "cachedTtfBytes", oldTtf);
+            ReflectionTestUtils.setField(ArchiveVoucherService.class, "cachedTtcFile", oldTtc);
+        }
     }
 
     @Test
     void approvalFlowPerItemPriorityShortCircuitMultiItemR013AndDashboardFunnelAccuracy() {
-        // 1. 多明细审批流先按单明细优先级短路再跨明细聚合
+        // 1. 多明细审批流先按单明细优先级短路再跨明细聚合，且最高管控等级规则胜出
         ApprovalFlowRule exemptRule = approvalFlowRuleRepository.save(
                 ApprovalFlowRule.create("测试交通绿色通道", 3L, 1L, BigDecimal.ZERO, false, false, 5, true)
+        );
+        ApprovalFlowRule finRule = approvalFlowRuleRepository.save(
+                ApprovalFlowRule.create("测试财务单控流", 3L, 2L, BigDecimal.ZERO, false, true, 10, true)
+        );
+        ApprovalFlowRule dirRule = approvalFlowRuleRepository.save(
+                ApprovalFlowRule.create("测试总监单控流", 3L, 3L, BigDecimal.ZERO, true, false, 20, true)
+        );
+        ApprovalFlowRule bothRule = approvalFlowRuleRepository.save(
+                ApprovalFlowRule.create("测试双控最高流", 3L, 4L, BigDecimal.ZERO, true, true, 6, true)
         );
         try {
             List<ClaimItem> twoTraffic = List.of(
@@ -453,8 +505,22 @@ class EnterpriseV6HardeningIntegrationTest {
             );
             assertEquals("测试交通绿色通道", flow.flowName());
             assertFalse(flow.requireDirector(), "高优先级单明细规则短路命中后不应再被低优先级大额规则叠加");
+
+            List<ClaimItem> threeItems = List.of(
+                    ClaimItem.create(1L, 2L, new BigDecimal("100.00"), "餐饮", LocalDate.now()),
+                    ClaimItem.create(1L, 3L, new BigDecimal("100.00"), "住宿", LocalDate.now()),
+                    ClaimItem.create(1L, 4L, new BigDecimal("100.00"), "办公", LocalDate.now())
+            );
+            ApprovalFlowService.MatchedFlow rankedFlow = approvalFlowService.matchForClaim(
+                    3L, 2L, new BigDecimal("300.00"), threeItems
+            );
+            assertEquals("测试双控最高流", rankedFlow.flowName());
+            assertTrue(rankedFlow.requireDirector() && rankedFlow.requireFinanceReview());
         } finally {
             approvalFlowRuleRepository.delete(exemptRule);
+            approvalFlowRuleRepository.delete(finRule);
+            approvalFlowRuleRepository.delete(dirRule);
+            approvalFlowRuleRepository.delete(bothRule);
         }
 
         // 2. 多明细 R013 按 claim_item 类目聚合（主类目交通，次类目餐饮仍检出近 7 天餐饮拆单）
@@ -584,7 +650,7 @@ class EnterpriseV6HardeningIntegrationTest {
             notificationRepository.deleteById(unreadNotice.getId());
         }
 
-        // 6. AI Copilot 滑动窗口限流验证（10次/60s，第11次触发 429）
+        // 6. AI Copilot & 个人票夹预识别滑动窗口限流验证
         String copilotRateKey = "rate:ai:copilot:" + emp.getId();
         redis.delete(copilotRateKey);
         try {
@@ -598,6 +664,29 @@ class EnterpriseV6HardeningIntegrationTest {
                     .andExpect(status().isTooManyRequests());
         } finally {
             redis.delete(copilotRateKey);
+        }
+
+        // 个人票夹上传同样受 rate:ai:pre-recognize 15次/60s 限流保护（不可绕过 DeepSeek 额度防护）
+        String preRateKey = "rate:ai:pre-recognize:" + emp.getId();
+        String uploadRateKey = "rate:upload:" + emp.getId();
+        redis.delete(preRateKey);
+        redis.delete(uploadRateKey);
+        try {
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < 15; i++) {
+                redis.opsForZSet().add(preRateKey, "seed-" + i, now - i);
+            }
+            byte[] uniquePng = new byte[PNG.length + 16];
+            System.arraycopy(PNG, 0, uniquePng, 0, PNG.length);
+            byte[] salt = UUID.randomUUID().toString().substring(0, 16).getBytes(StandardCharsets.US_ASCII);
+            System.arraycopy(salt, 0, uniquePng, PNG.length, 16);
+            mockMvc.perform(multipart("/api/wallet/upload")
+                            .file(new MockMultipartFile("file", "wallet-limit.png", "image/png", uniquePng))
+                            .header("Authorization", "Bearer " + empToken))
+                    .andExpect(status().isTooManyRequests());
+        } finally {
+            redis.delete(preRateKey);
+            redis.delete(uploadRateKey);
         }
 
         // 7. MongoDB 三大审计集合 TTL 索引存在性校验
@@ -650,6 +739,42 @@ class EnterpriseV6HardeningIntegrationTest {
             doc.save(out);
             return out.toByteArray();
         }
+    }
+
+    private static byte[] createPdfWithForgedUnsignedByteRangeGap() throws Exception {
+        byte[] base;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new org.apache.pdfbox.pdmodel.font.PDType1Font(
+                        org.apache.pdfbox.pdmodel.font.Standard14Fonts.FontName.HELVETICA), 10);
+                cs.newLineAtOffset(40, 720);
+                cs.showText("Forged unsigned middle payload");
+                cs.endText();
+            }
+            PDAcroForm form = new PDAcroForm(doc);
+            doc.getDocumentCatalog().setAcroForm(form);
+            PDSignatureField sigField = new PDSignatureField(form);
+            COSDictionary sig = new COSDictionary();
+            sig.setItem(COSName.TYPE, COSName.SIG);
+            sig.setItem(COSName.CONTENTS, new org.apache.pdfbox.cos.COSString(new byte[]{1, 2, 3, 4}));
+            org.apache.pdfbox.cos.COSArray br = new org.apache.pdfbox.cos.COSArray();
+            br.add(org.apache.pdfbox.cos.COSInteger.get(0));
+            br.add(org.apache.pdfbox.cos.COSInteger.get(10));
+            br.add(org.apache.pdfbox.cos.COSInteger.get(999999));
+            br.add(org.apache.pdfbox.cos.COSInteger.get(20));
+            sig.setItem(COSName.BYTERANGE, br);
+            sigField.getCOSObject().setItem(COSName.V, sig);
+            form.getFields().add(sigField);
+            doc.save(out);
+            base = out.toByteArray();
+        }
+        // 将占位符 999999 精准替换为 (base.length - 20) 使 signedEnd == base.length 但中间全为未签名对象
+        String raw = new String(base, StandardCharsets.ISO_8859_1);
+        String targetStart2 = String.format("%6d", base.length - 20);
+        return raw.replace("999999", targetStart2).getBytes(StandardCharsets.ISO_8859_1);
     }
 
     private String loginToken(String username, String password, String ip) throws Exception {

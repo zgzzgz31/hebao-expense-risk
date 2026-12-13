@@ -25,7 +25,7 @@ spring:
       host: localhost
       port: 6379
     mongodb:
-      uri: mongodb://localhost:27017/hebao
+      uri: mongodb://localhost:27017/hebao?serverSelectionTimeoutMS=2500&connectTimeoutMS=2500
       auto-index-creation: true
   rabbitmq:
     host: localhost

@@ -53,9 +53,15 @@ public class InvoicePreRecognitionService {
         this.rateLimiter = rateLimiter;
     }
 
+    public void checkAiPreRecognizeRateLimit(Long userId) {
+        if (userId != null) {
+            rateLimiter.checkLimit("rate:ai:pre-recognize:" + userId, 15, 60);
+        }
+    }
+
     public PreRecognizeView uploadAndRecognize(MultipartFile file) {
         AppUser user = currentUser.require();
-        rateLimiter.checkLimit("rate:ai:pre-recognize:" + user.getId(), 15, 60);
+        checkAiPreRecognizeRateLimit(user.getId());
         FileStorageService.UploadedFileView stored = fileStorageService.store(file);
         UploadedFile uploaded = uploadedFileRepository.findById(stored.id())
                 .orElseThrow(() -> new BusinessException(500, "上传文件读取失败"));
@@ -64,7 +70,7 @@ public class InvoicePreRecognitionService {
 
     public PreRecognizeView recognizeByFileId(Long fileId) {
         AppUser user = currentUser.require();
-        rateLimiter.checkLimit("rate:ai:pre-recognize:" + user.getId(), 15, 60);
+        checkAiPreRecognizeRateLimit(user.getId());
         UploadedFile uploaded = uploadedFileRepository.findById(fileId)
                 .filter(f -> f.getUploaderId().equals(user.getId()))
                 .orElseThrow(() -> new BusinessException(404, "文件不存在或无权访问"));

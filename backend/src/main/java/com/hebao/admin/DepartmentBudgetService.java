@@ -175,6 +175,12 @@ public class DepartmentBudgetService {
         if (budgetRepository.existsByDepartmentIdAndBudgetMonth(departmentId, month)) {
             return;
         }
+        // 在父表 department 行上加排他锁（严格顺序 department -> department_budget），
+        // 彻底杜绝同事务内多并发冷月 INSERT IGNORE 引发的 InnoDB S->X 锁升级死锁及多副本竞态。
+        departmentRepository.lockIdForUpdate(departmentId);
+        if (budgetRepository.existsByDepartmentIdAndBudgetMonth(departmentId, month)) {
+            return;
+        }
         BigDecimal inheritedLimit = budgetRepository
                 .findTopByDepartmentIdOrderByBudgetMonthDesc(departmentId)
                 .map(DepartmentBudget::getMonthlyLimit)

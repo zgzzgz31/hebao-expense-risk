@@ -80,6 +80,7 @@ public class InvoiceWalletService {
                 user.getId(), prepared.sha256(), InvoiceWalletItem.AVAILABLE)) {
             throw new BusinessException(400, "该发票原件已存在于您的可用票夹中，请勿重复上传");
         }
+        preRecognitionService.checkAiPreRecognizeRateLimit(user.getId());
 
         UploadedFile uploaded = fileStorageService.storePrepared(prepared);
         InvoicePreRecognitionService.PreRecognizeView recognized;

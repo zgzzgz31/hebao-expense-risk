@@ -109,7 +109,7 @@ services:
     environment:
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/hebao?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC
       SPRING_DATA_REDIS_HOST: redis
-      SPRING_DATA_MONGODB_URI: mongodb://mongo:27017/hebao
+      SPRING_DATA_MONGODB_URI: mongodb://mongo:27017/hebao?serverSelectionTimeoutMS=2500&connectTimeoutMS=2500
       SPRING_RABBITMQ_HOST: rabbitmq
       HEBAO_MINIO_ENDPOINT: http://minio:9000
       HEBAO_MINIO_PUBLIC_ENDPOINT: ${HEBAO_MINIO_PUBLIC_ENDPOINT:-http://localhost:9000}

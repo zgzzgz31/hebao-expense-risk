@@ -198,8 +198,9 @@ public class ReviewService {
         RiskContextService.PrecomputedSemantic precomputedSemantic =
                 riskContextService.precomputeSemanticOutsideTx(snapshotClaim, editedSellers.stream().distinct().toList());
 
+        com.hebao.risk.RiskAuditSnapshotDocument auditSnapshot;
         try {
-            txTemplate.executeWithoutResult(status -> {
+            auditSnapshot = txTemplate.execute(status -> {
                 ExpenseClaim claim = lock(claimId, ExpenseClaim.PENDING_FINANCE);
                 List<InvoiceRecord> invoices = invoiceRecordRepository.lockByClaimId(claimId);
                 for (InvoiceRecord invoice : invoices) {
@@ -258,22 +259,21 @@ public class ReviewService {
                     notificationService.pushClaimUpdated(owner.getManagerId(), claimId, claim.getClaimNo(), claim.getStatus(), "待你审批");
                 }
                 notificationService.pushClaimUpdatedToFinance(claimId, claim.getClaimNo(), claim.getStatus(), null);
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override
-                    public void afterCommit() {
-                        try {
-                            riskAuditSnapshotRepository.save(evaluation.snapshot());
-                        } catch (Exception exception) {
-                            log.warn("写入 MongoDB 财务核验风控快照失败 claimId={}: {}", claimId, exception.getMessage());
-                        }
-                    }
-                });
+                return evaluation.snapshot();
             });
         } catch (DataIntegrityViolationException exception) {
             if (RecognitionService.isDuplicateInvoiceConstraint(exception)) {
                 throw new BusinessException(400, "重复报销：该发票号码或原件已被其他报销单占用");
             }
             throw new BusinessException(400, "票面字段格式或长度不符合入库约束");
+        }
+        // 在 MySQL 事务提交并彻底归还 HikariCP 连接后再写入 MongoDB 审计快照，防止审计库抖动占住数据库连接
+        if (auditSnapshot != null) {
+            try {
+                riskAuditSnapshotRepository.save(auditSnapshot);
+            } catch (Exception exception) {
+                log.warn("写入 MongoDB 财务核验风控快照失败（MySQL 已提交）claimId={}: {}", claimId, exception.getMessage());
+            }
         }
     }
 

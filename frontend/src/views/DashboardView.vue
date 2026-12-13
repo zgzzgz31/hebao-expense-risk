@@ -314,12 +314,12 @@ function renderRiskChart() {
             return `${escapeHtml(it?.name || '')}<br/>命中次数：<b>${Number(it?.value || 0)}</b>`
           }
         },
-        grid: { left: 118, right: 26, top: 16, bottom: 26 },
+        grid: { left: 158, right: 26, top: 16, bottom: 26 },
         xAxis: { type: 'value', minInterval: 1, splitLine: { lineStyle: { color: '#eef2f6' } } },
         yAxis: {
           type: 'category',
           inverse: true,
-          data: entries.map(([code]) => `${code} ${RULE_META[code]?.name?.slice(0, 6) || '动态规则'}`)
+          data: entries.map(([code]) => `${code} ${RULE_META[code]?.name?.slice(0, 10) || '动态规则'}`)
         },
         series: [
           {
@@ -394,6 +394,8 @@ function renderGraph() {
         layout: 'force',
         roam: true,
         draggable: true,
+        zoom: 0.9,
+        center: ['50%', '50%'],
         label: {
           show: true,
           position: 'right',
@@ -406,8 +408,9 @@ function renderGraph() {
           { name: '高风险销方', itemStyle: { color: '#ef4444' } }
         ],
         force: {
-          repulsion: 260,
-          edgeLength: [75, 135]
+          repulsion: 240,
+          gravity: 0.16,
+          edgeLength: [68, 118]
         },
         nodes: g.nodes.map((n) => ({
           id: n.id,

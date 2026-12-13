@@ -89,7 +89,7 @@
           "refId": "A"
         },
         {
-          "expr": "(rate(hebao_recognition_duration_seconds_sum[5m]) / (rate(hebao_recognition_duration_seconds_count[5m]) > 0)) or (hebao_recognition_duration_seconds_max >= 0)",
+          "expr": "(sum by (mode) (rate(hebao_recognition_duration_seconds_sum[5m])) / (sum by (mode) (rate(hebao_recognition_duration_seconds_count[5m])) > 0)) or max by (mode) (hebao_recognition_duration_seconds_max)",
           "legendFormat": "{{mode}} 均值/峰值",
           "refId": "B"
         }
@@ -102,9 +102,19 @@
       "title": "各风控规则累计命中分布 (R001-R014)",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 13 },
       "datasource": { "type": "prometheus", "uid": "hebao-prometheus" },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "lcd",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        }
+      },
       "targets": [
         {
-          "expr": "sum by (ruleCode, level) (hebao_risk_hits_persisted_by_rule > 0) or sum by (ruleCode, level) (hebao_risk_hits_total)",
+          "expr": "sort_desc(sum by (ruleCode, level) (hebao_risk_hits_persisted_by_rule > 0)) or sum by (ruleCode, level) (hebao_risk_hits_total > 0)",
           "legendFormat": "{{ruleCode}} ({{level}})",
           "refId": "A"
         }

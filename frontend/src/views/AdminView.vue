@@ -354,7 +354,14 @@
           </el-table-column>
           <el-table-column label="操作" width="90">
             <template #default="{ row }">
-              <el-button link type="primary" @click="doRetryOutbox(row)">重投</el-button>
+              <el-button
+                link
+                type="primary"
+                :disabled="row.status === 'SENT'"
+                @click="doRetryOutbox(row)"
+              >
+                {{ row.status === 'SENT' ? '已投递' : '重投' }}
+              </el-button>
             </template>
           </el-table-column>
         </el-table>

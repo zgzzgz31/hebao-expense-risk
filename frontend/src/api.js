@@ -25,10 +25,10 @@ async function silentRefreshToken() {
         if (!data?.token) {
           throw new Error('INVALID_REFRESH_RESPONSE')
         }
-        localStorage.setItem('token', data.token)
         if (data.refreshToken) {
           localStorage.setItem('refreshToken', data.refreshToken)
         }
+        localStorage.setItem('token', data.token)
         window.dispatchEvent(
           new CustomEvent('hebao:token-refreshed', {
             detail: { token: data.token, refreshToken: data.refreshToken || '' }
@@ -81,7 +81,13 @@ http.interceptors.response.use(
           original.headers.Authorization = `Bearer ${newToken}`
           return http(original)
         } catch {
-          // refresh failed, fall through to clear auth
+          // 若并发标签页已写入更新后的有效 Token，则直接复用重试，绝不误清兄弟标签页会话
+          const latestAfterFail = localStorage.getItem('token') || ''
+          if (latestAfterFail && failedAuthHeader && failedAuthHeader !== `Bearer ${latestAfterFail}`) {
+            original.headers = original.headers || {}
+            original.headers.Authorization = `Bearer ${latestAfterFail}`
+            return http(original)
+          }
         }
       }
       clearAuthStorage()

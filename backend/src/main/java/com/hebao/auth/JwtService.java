@@ -7,6 +7,7 @@ import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 
 import javax.crypto.SecretKey;
@@ -14,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
 import java.util.UUID;
 
 @Service
@@ -22,11 +24,28 @@ public class JwtService {
     private static final String BLACKLIST_PREFIX = "auth:blacklist:";
     private static final String REFRESH_PREFIX = "auth:refresh:";
     private static final String REFRESH_GRACE_PREFIX = "auth:refresh:grace:";
+    private static final String REFRESH_INFLIGHT_PREFIX = "auth:refresh:inflight:";
     private static final String USER_STATE_PREFIX = "auth:user_state:";
     private static final String SSE_TICKET_PREFIX = "sse:ticket:";
     private static final Duration REFRESH_TTL = Duration.ofDays(7);
     private static final Duration USER_STATE_TTL = Duration.ofMinutes(30);
     private static final Duration SSE_TICKET_TTL = Duration.ofSeconds(30);
+
+    // 原子消费 refreshToken 并同步打上 5s in-flight 标记，彻底消除双标签毫秒级并发刷新导致的 401 竞态窗口
+    private static final DefaultRedisScript<String> CONSUME_REFRESH_WITH_INFLIGHT_SCRIPT = new DefaultRedisScript<>(
+            """
+            local val = redis.call('GET', KEYS[1])
+            if not val then
+                return nil
+            end
+            redis.call('DEL', KEYS[1])
+            if tonumber(ARGV[1]) > 0 then
+                redis.call('SET', KEYS[2], '1', 'EX', 5)
+            end
+            return val
+            """,
+            String.class
+    );
 
     private final JwtProperties properties;
     private final StringRedisTemplate redis;
@@ -166,35 +185,99 @@ public class JwtService {
         String trimmed = refreshToken.trim();
         long graceSeconds = properties.effectiveRefreshGraceSeconds();
         if (graceSeconds > 0) {
-            String gracePayload = redis.opsForValue().get(REFRESH_GRACE_PREFIX + trimmed);
-            if (gracePayload != null && !gracePayload.isBlank()) {
-                RotatedSession cached = parseGracePayload(gracePayload);
-                if (cached != null) {
-                    return cached;
-                }
+            RotatedSession cached = loadGraceSession(trimmed);
+            if (cached != null) {
+                return cached;
             }
         }
 
-        Long userId = consumeRefreshToken(trimmed);
-        if (userId == null) {
+        String rawPayload = redis.execute(
+                CONSUME_REFRESH_WITH_INFLIGHT_SCRIPT,
+                List.of(REFRESH_PREFIX + trimmed, REFRESH_INFLIGHT_PREFIX + trimmed),
+                String.valueOf(graceSeconds)
+        );
+        if (rawPayload == null || rawPayload.isBlank()) {
+            if (graceSeconds > 0) {
+                return awaitInflightGraceSession(trimmed);
+            }
             return null;
         }
-        AppUser user = appUserRepository.findById(userId)
-                .filter(AppUser::isEnabled)
-                .orElse(null);
-        if (user == null) {
-            return null;
-        }
-        String newAccessToken = issue(user);
-        String newRefreshToken = issueRefreshToken(user);
-        if (graceSeconds > 0) {
-            String graceValue = user.getId() + "|" + user.getTokenVersion() + "|" + newRefreshToken + "|" + newAccessToken;
-            try {
-                redis.opsForValue().set(REFRESH_GRACE_PREFIX + trimmed, graceValue, Duration.ofSeconds(graceSeconds));
-            } catch (RuntimeException ignored) {
+
+        try {
+            AppUser user = resolveActiveUserFromRefreshPayload(rawPayload);
+            if (user == null) {
+                return null;
+            }
+            String newAccessToken = issue(user);
+            String newRefreshToken = issueRefreshToken(user);
+            if (graceSeconds > 0) {
+                String graceValue = user.getId() + "|" + user.getTokenVersion() + "|" + newRefreshToken + "|" + newAccessToken;
+                try {
+                    redis.opsForValue().set(REFRESH_GRACE_PREFIX + trimmed, graceValue, Duration.ofSeconds(graceSeconds));
+                } catch (RuntimeException ignored) {
+                }
+            }
+            return new RotatedSession(user, newAccessToken, newRefreshToken);
+        } finally {
+            if (graceSeconds > 0) {
+                try {
+                    redis.delete(REFRESH_INFLIGHT_PREFIX + trimmed);
+                } catch (RuntimeException ignored) {
+                }
             }
         }
-        return new RotatedSession(user, newAccessToken, newRefreshToken);
+    }
+
+    private AppUser resolveActiveUserFromRefreshPayload(String value) {
+        try {
+            String[] parts = value.trim().split(":", 2);
+            Long uid = Long.parseLong(parts[0]);
+            Integer tokenVer = parts.length > 1 ? Integer.parseInt(parts[1]) : null;
+            AppUser user = appUserRepository.findById(uid).orElse(null);
+            if (user == null || !user.isEnabled()) {
+                return null;
+            }
+            if (tokenVer != null && user.getTokenVersion() != tokenVer) {
+                return null;
+            }
+            return user;
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private RotatedSession loadGraceSession(String trimmedToken) {
+        String gracePayload = redis.opsForValue().get(REFRESH_GRACE_PREFIX + trimmedToken);
+        if (gracePayload != null && !gracePayload.isBlank()) {
+            return parseGracePayload(gracePayload);
+        }
+        return null;
+    }
+
+    private RotatedSession awaitInflightGraceSession(String trimmedToken) {
+        RotatedSession immediate = loadGraceSession(trimmedToken);
+        if (immediate != null) {
+            return immediate;
+        }
+        // 仅当首请求仍在飞行中（inflight 键存在）时短轮询等待宽限结果，无效/已吊销令牌零延迟直接返回 401
+        String inflightKey = REFRESH_INFLIGHT_PREFIX + trimmedToken;
+        for (int attempt = 0; attempt < 25; attempt++) {
+            boolean inFlight = Boolean.TRUE.equals(redis.hasKey(inflightKey));
+            RotatedSession ready = loadGraceSession(trimmedToken);
+            if (ready != null) {
+                return ready;
+            }
+            if (!inFlight) {
+                return null;
+            }
+            try {
+                Thread.sleep(20L);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+        return loadGraceSession(trimmedToken);
     }
 
     private RotatedSession parseGracePayload(String payload) {
@@ -231,6 +314,7 @@ public class JwtService {
         try {
             redis.delete(REFRESH_PREFIX + trimmed);
             redis.delete(REFRESH_GRACE_PREFIX + trimmed);
+            redis.delete(REFRESH_INFLIGHT_PREFIX + trimmed);
         } catch (RuntimeException ignored) {
         }
     }
